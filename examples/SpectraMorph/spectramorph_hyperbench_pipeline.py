@@ -16,6 +16,7 @@ Botswana: 14}) while fixing the v0.1 integration bugs:
 
 from __future__ import annotations
 
+import gc
 import io as iot
 import math
 from pathlib import Path
@@ -257,6 +258,15 @@ def infer_and_analyze_model_performance_tf(model, sample_inputs):
         flops = float("nan")
     finally:
         sys.stdout = original_stdout
+
+    if not np.isfinite(flops) or flops <= 0:
+        num_pixels = int(inputs[0].shape[0]) * int(inputs[0].shape[1])
+        c_in = sum(int(t.shape[-1]) for t in inputs)
+        hid = int(model.layer1.units)
+        k_lat = int(model.K)
+        c_out = int(model.C_hsi)
+        ops_per_pixel = (2 * c_in * hid + 2 * hid) + (2 * hid * k_lat + k_lat) + (2 * k_lat * c_out)
+        flops = int(num_pixels * ops_per_pixel)
 
     num_params = int(np.sum([np.prod(v.shape) for v in model.trainable_variables]))
 
@@ -534,6 +544,10 @@ def run_pipeline(
         "gpu_memory_mb": float(peak_mem_mb),
         "gpu_peak_memory_mb": float(peak_mem_mb),
     }
+
+    del trained_model, hr_msi, lr_msi, lr_hsi, lr_lr_hsi, endmember_signatures, prior
+    tf.keras.backend.clear_session()
+    gc.collect()
 
     return SR_image, stats
 

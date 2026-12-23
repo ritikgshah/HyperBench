@@ -17,6 +17,7 @@ Fixes included over v0.1:
 
 from __future__ import annotations
 
+import gc
 import io as iot
 import math
 from pathlib import Path
@@ -225,6 +226,15 @@ def infer_and_analyze_model_performance_tf(model, sample_inputs):
         flops = float("nan")
     finally:
         sys.stdout = original_stdout
+
+    if not np.isfinite(flops) or flops <= 0:
+        inp = sample_inputs[0]
+        num_pixels = int(inp.shape[0]) * int(inp.shape[1])
+        c_in = int(inp.shape[-1])
+        hid = int(model.layer1.units)
+        c_out = int(model.num_outputs)
+        ops_per_pixel = (2 * c_in * hid + 3 * hid) + 5 * (2 * hid * hid + 3 * hid) + 3 * hid + (2 * hid * c_out + c_out)
+        flops = int(num_pixels * ops_per_pixel)
 
     num_params = int(np.sum([np.prod(v.shape) for v in model.trainable_variables]))
 
@@ -457,6 +467,10 @@ def run_pipeline(
         "gpu_memory_mb": float(peak_mem_mb),
         "gpu_peak_memory_mb": float(peak_mem_mb),
     }
+
+    del trained_spectral_sr_mlp, hr_msi, lr_hsi, lr_msi
+    tf.keras.backend.clear_session()
+    gc.collect()
 
     return SR_image, stats
 

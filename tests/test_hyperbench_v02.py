@@ -382,3 +382,92 @@ def test_cloud_cpu_prepare_gpu_reconstruct_cpu_score_split(tmp_path: Path):
     assert np.isfinite(scored.rows[0]["PSNR"])
     assert np.isfinite(scored.rows[0]["V1_PSNR"])
     assert float(scored.rows[0]["training_time_sec"]) == pytest.approx(0.01)
+
+
+# ---------------------------------------------------------------------------
+# 6. End-to-End Smoke Tests for All 6 Benchmark Method Pipelines (Colab CPU/GPU)
+# ---------------------------------------------------------------------------
+def _make_fast_method_kwargs(method_name: str) -> dict:
+    if method_name == "SpectraLift":
+        return {"num_epochs": 2, "sin_hidden_size": 16}
+    if method_name == "SpectraMorph":
+        return {"epochs": 2, "hidden_size": 32, "num_endmembers": 4}
+    if method_name == "MIAE":
+        return {"max_iter": 2, "edm_num": 6, "stage": 2}
+    if method_name == "C2FF":
+        return {"niter2_SPe": 1, "niter_decay2_SPe": 1}
+    if method_name == "SDP":
+        return {
+            "sdm_epochs": 3,
+            "sdm_batch_size": 8,
+            "sdm_layers": 2,
+            "sdm_hidden": 32,
+            "timesteps": 2,
+            "inner_K": 1,
+        }
+    if method_name == "SSSR":
+        return {"epochs": 2}
+    raise ValueError(method_name)
+
+
+@pytest.mark.parametrize(
+    "method_name",
+    ["SpectraLift", "SpectraMorph", "MIAE", "C2FF", "SDP", "SSSR"],
+)
+def test_all_six_method_adapters_smoke_system_and_optics_psf(
+    tmp_path: Path,
+    method_name: str,
+):
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    examples_dir = str(repo_root / "examples")
+    if examples_dir not in sys.path:
+        sys.path.insert(0, examples_dir)
+
+    from baselines import build_method_adapter
+
+    rng = np.random.default_rng(2027)
+    cube = rng.uniform(0.15, 0.85, size=(32, 32, 12)).astype(np.float32)
+    mat_path = tmp_path / "mini_scene.mat"
+    sio.savemat(mat_path, {"cube": cube})
+
+    # Physical wavelengths spanning 400-2450 nm so 4-band IKONOS SRF is 100% covered
+    wavelengths = np.linspace(400.0, 2450.0, 12, dtype=np.float32)
+
+    for psf_mode in ("system", "optics"):
+        adapter = build_method_adapter(
+            method_name,
+            **_make_fast_method_kwargs(method_name),
+        )
+        cfg = BenchmarkConfig(
+            scene_path=mat_path,
+            scene_key="cube",
+            scene_name="dc_mall",
+            wavelengths=wavelengths,
+            psf_names=["gaussian"],
+            psf_kernel_radii=[3],
+            psf_sigmas=[1.5],
+            downsample_mode="system",
+            psf_given_to_methods=psf_mode,
+            degradation_specs=[
+                DegradationSpec(
+                    downsample_ratio=4,
+                    msi_band_count=4,
+                    spatial_snr_db=35.0,
+                )
+            ],
+            save_csv=False,
+            fail_fast=True,
+        )
+        res = run_benchmark(adapter, cfg)
+        assert len(res.rows) == 1
+        row = res.rows[0]
+        assert row["status"] == "success", row.get("error")
+        assert row["gt_shape"] == (32, 32, 12)
+        assert np.isfinite(row["PSNR"])
+        assert np.isfinite(row["SAM"])
+        assert row["num_parameters"] > 0
+        assert row["flops"] > 0
+        assert row["training_time_sec"] >= 0.0
+        assert row["inference_time_sec"] >= 0.0

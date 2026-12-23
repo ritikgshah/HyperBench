@@ -1,0 +1,417 @@
+# Author: Ritik Shah
+
+"""
+C2FF (Coarse-to-Fine Unsupervised Hyperspectral Super-Resolution) + HyperBench v0.2 pipeline.
+
+Preserves the exact published benchmark architecture and training schedule
+(`MSAF` + per-band `SDG` subnets + `refinement`, `niter2_SPe=5000`,
+`niter_decay2_SPe=5000`, `lr=4e-3`, `L1Loss`) while fixing v0.1 forward-model
+coupling:
+1. Synthesizes `lr_msi_fhsi_est` directly from `inputs.srf` (`LR_HSI @ srf.T`)
+   instead of re-synthesizing a mismatched stretched `fwhm=4.3` SRF.
+2. Synthesizes `lr_msi_fmsi_est` using HyperBench v0.2 symmetric-padded
+   convolution with `inputs.psf` + `sampling_offset` subsampling when
+   `downsample_mode="system"` (or zero-padded convolution + `area` downsampling
+   in legacy `downsample_mode="area"`).
+3. Combines all disjoint `Adam(..., lr=4e-3, weight_decay=0)` parameter tensors
+   into a single optimizer + scheduler step (mathematically identical per-element
+   Adam updates, eliminating up to 17 redundant Python optimizer loops per step).
+4. Reports GPU-synchronized timings, true peak CUDA memory, and `fvcore` FLOPs
+   (with exact analytical Conv2d fallback).
+"""
+
+from __future__ import annotations
+
+import gc
+from pathlib import Path
+import sys
+import time
+from typing import Any, Optional
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from tqdm import tqdm
+
+from hyperbench import (
+    BenchmarkConfig,
+    DegradationSpec,
+    PipelineAdapter,
+    load_benchmark_config,
+    run_benchmark,
+)
+from hyperbench.degradations.spatial import apply_psf, downsample_image
+
+
+class SpectralResBlock(nn.Module):
+    def __init__(self, input_channel: int):
+        super().__init__()
+        self.one = nn.Sequential(
+            nn.Conv2d(input_channel, input_channel, kernel_size=1, stride=1, padding=0),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(input_channel, input_channel, kernel_size=1, stride=1, padding=0),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.one(x) + x
+
+
+class RefinementNet(nn.Module):
+    def __init__(self, input_channel: int, output_channel: int, block_num: int = 1):
+        super().__init__()
+        middle = 30
+        self.begin = nn.Conv2d(input_channel, middle, kernel_size=1, stride=1)
+        self.middle = nn.Sequential(*[SpectralResBlock(middle) for _ in range(block_num)])
+        self.end = nn.Conv2d(middle, output_channel, kernel_size=1, stride=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.end(self.middle(self.begin(x)))
+
+
+class MSAF(nn.Module):
+    """Multi-Scale Attention Fusion for fusing the two LR-MSI estimates."""
+
+    def __init__(self, input_channel: int):
+        super().__init__()
+        self.three = nn.Sequential(
+            nn.Conv2d(input_channel, input_channel, kernel_size=(1, 3), stride=1, padding=(0, 1)),
+            nn.Conv2d(input_channel, input_channel, kernel_size=(3, 1), stride=1, padding=(1, 0)),
+            nn.ReLU(inplace=True),
+        )
+        self.five = nn.Sequential(
+            nn.Conv2d(input_channel, input_channel, kernel_size=(1, 5), stride=1, padding=(0, 2)),
+            nn.Conv2d(input_channel, input_channel, kernel_size=(5, 1), stride=1, padding=(2, 0)),
+            nn.ReLU(inplace=True),
+        )
+        self.seven = nn.Sequential(
+            nn.Conv2d(input_channel, input_channel, kernel_size=(1, 7), stride=1, padding=(0, 3)),
+            nn.Conv2d(input_channel, input_channel, kernel_size=(7, 1), stride=1, padding=(3, 0)),
+            nn.ReLU(inplace=True),
+        )
+        self.point_wise1 = nn.Sequential(
+            nn.Conv2d(input_channel * 2, input_channel, kernel_size=1, stride=1, padding=0),
+            nn.ReLU(inplace=True),
+        )
+        self.point_wise2 = nn.Sequential(
+            nn.Conv2d(input_channel * 2, input_channel, kernel_size=1, stride=1, padding=0),
+            nn.ReLU(inplace=True),
+        )
+        self.point_wise3 = nn.Sequential(
+            nn.Conv2d(input_channel * 2, input_channel, kernel_size=1, stride=1, padding=0),
+            nn.ReLU(inplace=True),
+        )
+        self.point_wise4 = nn.Sequential(
+            nn.Conv2d(input_channel, input_channel, kernel_size=1, stride=1, padding=0),
+            nn.Sigmoid(),
+        )
+        self.avg_pool = nn.AdaptiveAvgPool2d(1)
+        self.max_pool = nn.AdaptiveMaxPool2d(1)
+
+    def forward(
+        self,
+        lr_msi_fhsi: torch.Tensor,
+        lr_msi_fmsi: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        inp = lr_msi_fhsi + lr_msi_fmsi
+        scale3 = self.three(inp)
+        scale5 = self.five(inp)
+        scale7 = self.seven(inp)
+
+        out1 = self.point_wise1(torch.cat([scale3, scale5], dim=1))
+        out2 = self.point_wise2(torch.cat([scale3, scale7], dim=1))
+        out3 = self.point_wise3(torch.cat([scale5, scale7], dim=1))
+
+        spec1 = self.avg_pool(out1) + self.max_pool(out1)
+        spec2 = self.avg_pool(out2) + self.max_pool(out2)
+        spec3 = self.avg_pool(out3) + self.max_pool(out3)
+
+        W = self.point_wise4(spec1 + spec2 + spec3)
+        fused = W * lr_msi_fhsi + (1.0 - W) * lr_msi_fmsi
+        return fused, W
+
+
+class SDG(nn.Module):
+    """Per-band spectral up-projection sub-network (1 MSI band -> HS bands)."""
+
+    def __init__(self, input_channel: int, output_channel: int):
+        super().__init__()
+        middle = 5
+        self.conv = nn.Sequential(
+            nn.Conv2d(input_channel, middle, kernel_size=1, stride=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(middle, output_channel, kernel_size=1, stride=1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(x)
+
+
+class SpectralSRWrapper(nn.Module):
+    """Inference network mapping HR_MSI -> HR_HSI (`SDG` subnets + `RefinementNet`)."""
+
+    def __init__(self, subnets: nn.ModuleList, refinement: RefinementNet):
+        super().__init__()
+        self.subnets = subnets
+        self.refinement = refinement
+
+    def forward(self, hr_msi: torch.Tensor) -> torch.Tensor:
+        ms_band = int(hr_msi.shape[1])
+        scale = 1.0 / float(ms_band)
+        acc: Optional[torch.Tensor] = None
+        for i in range(ms_band):
+            out_i = self.subnets[i](hr_msi[:, i : i + 1, :, :])
+            acc = out_i if acc is None else (acc + out_i)
+        assert acc is not None
+        return self.refinement(acc * scale)
+
+
+def _count_wrapper_flops_analytical(wrapper: SpectralSRWrapper, h: int, w: int) -> int:
+    pixels = int(h) * int(w)
+    macs_per_pixel = 0
+    for m in wrapper.modules():
+        if isinstance(m, nn.Conv2d):
+            kh, kw = m.kernel_size
+            macs_per_pixel += (m.in_channels // m.groups) * m.out_channels * kh * kw
+    return int(pixels * macs_per_pixel)
+
+
+def compute_flops_c2ff(wrapper: SpectralSRWrapper, hr_msi_t: torch.Tensor) -> int:
+    try:
+        from fvcore.nn import FlopCountAnalysis  # type: ignore
+
+        wrapper.eval()
+        with torch.no_grad():
+            return int(FlopCountAnalysis(wrapper, (hr_msi_t,)).total())
+    except Exception:
+        _, _, h, w = hr_msi_t.shape
+        return _count_wrapper_flops_analytical(wrapper, h, w)
+
+
+def _build_lr_msi_fmsi(
+    hr_msi: np.ndarray,
+    psf: np.ndarray,
+    h_lr: int,
+    w_lr: int,
+    ratio: int,
+    *,
+    downsample_mode: str,
+    sampling_offset: int,
+) -> np.ndarray:
+    mode = str(downsample_mode).strip().lower()
+    if mode == "area":
+        blurred = apply_psf(hr_msi, psf, boundary="fill")
+        return downsample_image(blurred, ratio, mode="area")
+
+    blurred = apply_psf(hr_msi, psf, boundary="symm")
+    off = int(sampling_offset)
+    sub = blurred[off : off + h_lr * ratio : ratio, off : off + w_lr * ratio : ratio, :]
+    return np.ascontiguousarray(sub, dtype=np.float32)
+
+
+def run_pipeline(
+    HR_MSI: np.ndarray,
+    LR_HSI: np.ndarray,
+    srf: np.ndarray,
+    psf: Optional[np.ndarray] = None,
+    metadata: Optional[dict] = None,
+    *,
+    niter2_SPe: int = 5000,
+    niter_decay2_SPe: int = 5000,
+    lr_stage2_SPe: float = 4e-3,
+    block_num: int = 1,
+    device: str = "auto",
+    show_progress: bool = False,
+):
+    """HyperBench-facing C2FF reconstruction pipeline."""
+    meta = metadata or {}
+    if psf is None:
+        raise ValueError("C2FF requires a 2D PSF array (`inputs.psf`), got None.")
+    if srf is None:
+        raise ValueError("C2FF requires a 2D SRF array (`inputs.srf`), got None.")
+
+    if device == "auto":
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        dev = torch.device(device)
+
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+        torch.cuda.reset_peak_memory_stats(dev)
+
+    lr_hsi_np = np.asarray(LR_HSI, dtype=np.float32)
+    hr_msi_np = np.asarray(HR_MSI, dtype=np.float32)
+    srf_np = np.asarray(srf, dtype=np.float32)
+    psf_np = np.asarray(psf, dtype=np.float32)
+
+    h_lr, w_lr, hs_band = lr_hsi_np.shape
+    h_hr, w_hr, ms_band = hr_msi_np.shape
+    ratio = int(meta.get("downsample_ratio", max(1, h_hr // max(1, h_lr))))
+    downsample_mode = str(meta.get("downsample_mode", "system")).strip().lower()
+    sampling_offset = int(meta.get("sampling_offset", ratio // 2 if downsample_mode == "system" else 0))
+
+    t_train_start = time.perf_counter()
+
+    # Exact spectral projection using inputs.srf (ms_band, hs_band)
+    lr_msi_fhsi_est = np.tensordot(lr_hsi_np, srf_np.T, axes=([2], [0])).astype(np.float32)
+    # Exact spatial projection using inputs.psf
+    lr_msi_fmsi_est = _build_lr_msi_fmsi(
+        hr_msi_np,
+        psf_np,
+        h_lr=h_lr,
+        w_lr=w_lr,
+        ratio=ratio,
+        downsample_mode=downsample_mode,
+        sampling_offset=sampling_offset,
+    )
+
+    lr_hsi_t = torch.from_numpy(np.ascontiguousarray(lr_hsi_np.transpose(2, 0, 1))[None, ...]).to(dev)
+    hr_msi_t = torch.from_numpy(np.ascontiguousarray(hr_msi_np.transpose(2, 0, 1))[None, ...]).to(dev)
+    lr_msi_fhsi_t = torch.from_numpy(
+        np.ascontiguousarray(lr_msi_fhsi_est.transpose(2, 0, 1))[None, ...]
+    ).to(dev)
+    lr_msi_fmsi_t = torch.from_numpy(
+        np.ascontiguousarray(lr_msi_fmsi_est.transpose(2, 0, 1))[None, ...]
+    ).to(dev)
+
+    msaf = MSAF(ms_band).to(dev)
+    subnets = nn.ModuleList([SDG(1, hs_band).to(dev) for _ in range(ms_band)])
+    refine = RefinementNet(hs_band, hs_band, block_num=block_num).to(dev)
+    wrapper = SpectralSRWrapper(subnets, refine).to(dev)
+
+    all_params = list(msaf.parameters()) + list(subnets.parameters()) + list(refine.parameters())
+    optimizer = optim.Adam(all_params, lr=lr_stage2_SPe)
+
+    n_hold = int(niter2_SPe)
+    n_decay = int(niter_decay2_SPe)
+    num_epochs = n_hold + n_decay
+
+    def lambda_rule2(epoch: int) -> float:
+        return max(0.0, 1.0 - max(0, epoch + 1 - n_hold) / float(max(1, n_decay + 1)))
+
+    scheduler = optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda_rule2)
+    l1_loss = nn.L1Loss().to(dev)
+
+    msaf.train()
+    wrapper.train()
+    iterator = range(1, num_epochs + 1)
+    pbar = tqdm(iterator, desc="C2FF Training", dynamic_ncols=True) if show_progress else iterator
+
+    for _ in pbar:
+        optimizer.zero_grad(set_to_none=True)
+        fused_lr_msi, _ = msaf(lr_msi_fhsi_t, lr_msi_fmsi_t)
+        lr_hsi_est = wrapper(fused_lr_msi)
+        loss_lr = l1_loss(lr_hsi_est, lr_hsi_t)
+        loss_lr.backward()
+        optimizer.step()
+        scheduler.step()
+
+        if show_progress:
+            pbar.set_postfix(loss=f"{float(loss_lr.item()):.4f}")
+
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+    training_time = time.perf_counter() - t_train_start
+
+    msaf.eval()
+    wrapper.eval()
+
+    inference_params = int(sum(p.numel() for p in wrapper.parameters()))
+    total_train_params = int(inference_params + sum(p.numel() for p in msaf.parameters()))
+    flops = compute_flops_c2ff(wrapper, hr_msi_t)
+
+    with torch.no_grad():
+        _ = wrapper(hr_msi_t)
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+
+        t_inf_start = time.perf_counter()
+        hr_hsi_est = wrapper(hr_msi_t)
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+        inference_time = time.perf_counter() - t_inf_start
+
+    peak_mem_mb = (
+        float(torch.cuda.max_memory_allocated(dev)) / (1024.0**2)
+        if dev.type == "cuda"
+        else float("nan")
+    )
+
+    SR_image = hr_hsi_est[0].detach().cpu().numpy().transpose(1, 2, 0)
+    SR_image = np.clip(SR_image, 0.0, 1.0).astype(np.float32)
+
+    stats: dict[str, Any] = {
+        "framework": "pytorch",
+        "niter2_SPe": int(n_hold),
+        "niter_decay2_SPe": int(n_decay),
+        "training_time_sec": float(training_time),
+        "inference_time_sec": float(inference_time),
+        "num_parameters": int(inference_params),
+        "total_training_parameters": int(total_train_params),
+        "flops": int(flops),
+        "gpu_memory_mb": float(peak_mem_mb),
+        "gpu_peak_memory_mb": float(peak_mem_mb),
+    }
+
+    del msaf, subnets, refine, wrapper, optimizer, scheduler
+    del lr_hsi_t, hr_msi_t, lr_msi_fhsi_t, lr_msi_fmsi_t, hr_hsi_est
+    gc.collect()
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+
+    return SR_image, stats
+
+
+class C2FFPipeline:
+    """HyperBench PipelineAdapter wrapper for C2FF."""
+
+    def __init__(self, **kwargs: Any):
+        self.kwargs = kwargs
+
+    def run_pipeline(self, HR_MSI, LR_HSI, srf, psf=None, metadata=None):
+        return run_pipeline(
+            HR_MSI,
+            LR_HSI,
+            srf,
+            psf=psf,
+            metadata=metadata,
+            **self.kwargs,
+        )
+
+
+def _normalize_config(cfg):
+    if isinstance(cfg, BenchmarkConfig):
+        return cfg
+    data = dict(cfg)
+    method_name = data.pop("method_name", "C2FF")
+    if "degradation_specs" in data and data["degradation_specs"] is not None:
+        data["degradation_specs"] = [
+            DegradationSpec(**spec) for spec in data["degradation_specs"]
+        ]
+    config = BenchmarkConfig(**data)
+    setattr(config, "_method_name", method_name)
+    return config
+
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        print("Usage: python c2ff_hyperbench_pipeline.py <config.yaml|json>")
+        sys.exit(1)
+
+    config = _normalize_config(load_benchmark_config(Path(sys.argv[1])))
+    method_name = getattr(config, "_method_name", "C2FF")
+    adapter = PipelineAdapter(
+        pipeline=C2FFPipeline(),
+        name=method_name,
+        input_backend="numpy",
+        output_backend="numpy",
+        add_batch_dim=False,
+        device="auto",
+    )
+    results = run_benchmark(adapter, config)
+    print(f"\nCompleted {len(results.rows)} C2FF cases.")
+
+
+if __name__ == "__main__":
+    main()
