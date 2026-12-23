@@ -118,10 +118,12 @@ def resolve_sdp_lr(
 
 
 def linear_beta_schedule(timesteps: int) -> torch.Tensor:
-    scale = 1000.0 / float(timesteps)
-    beta_start = scale * 0.0001
-    beta_end = scale * 0.02
-    return torch.linspace(beta_start, beta_end, timesteps, dtype=torch.float64)
+    scale = 1000.0 / float(max(1, int(timesteps)))
+    beta_start = min(scale * 0.0001, 0.5)
+    beta_end = min(scale * 0.02, 0.999)
+    if beta_start >= beta_end:
+        beta_start = min(0.0001, 0.5 * beta_end)
+    return torch.linspace(beta_start, beta_end, int(timesteps), dtype=torch.float64)
 
 
 def timestep_embedding(timesteps: torch.Tensor, dim: int, max_period: int = 10000) -> torch.Tensor:

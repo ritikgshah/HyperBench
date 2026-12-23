@@ -401,9 +401,7 @@ def train_mlp(
         prior_hsi = None
         _ = model(lr_msi[:1, :1, :], None)
 
-    lr_var = tf.Variable(init_lr, trainable=False, dtype=tf.float32)
-    optimizer = tf.keras.optimizers.Adam(learning_rate=lr_var)
-    mae = tf.keras.losses.MeanAbsoluteError()
+    optimizer = tf.keras.optimizers.Adam(learning_rate=float(init_lr))
 
     def one_cycle_lr(epoch_idx: int) -> float:
         if epochs <= 1:
@@ -419,7 +417,7 @@ def train_mlp(
     def train_step_no_prior(x_msi, y_hsi):
         with tf.GradientTape() as tape:
             pred, _ = model(x_msi, None)
-            loss = mae(y_hsi, pred)
+            loss = tf.reduce_mean(tf.abs(y_hsi - pred))
         grads = tape.gradient(loss, model.trainable_variables)
         optimizer.apply_gradients(zip(grads, model.trainable_variables))
         return loss
@@ -428,7 +426,7 @@ def train_mlp(
     def train_step_with_prior(x_msi, x_prior, y_hsi):
         with tf.GradientTape() as tape:
             pred, _ = model(x_msi, x_prior)
-            loss = mae(y_hsi, pred)
+            loss = tf.reduce_mean(tf.abs(y_hsi - pred))
         grads = tape.gradient(loss, model.trainable_variables)
         optimizer.apply_gradients(zip(grads, model.trainable_variables))
         return loss
@@ -439,7 +437,10 @@ def train_mlp(
     last_loss = None
     for epoch_idx in pbar:
         current_lr = one_cycle_lr(epoch_idx)
-        lr_var.assign(current_lr)
+        if hasattr(optimizer.learning_rate, "assign"):
+            optimizer.learning_rate.assign(float(current_lr))
+        else:
+            optimizer.learning_rate = float(current_lr)
 
         if batch_size is None:
             if prior_hsi is None:

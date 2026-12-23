@@ -412,6 +412,13 @@ def batched_inference(model, hr_msi, batch_size):
     return SR
 
 
+def _make_leaky_relu(slope: float = 0.3):
+    try:
+        return LeakyReLU(negative_slope=slope)
+    except TypeError:
+        return LeakyReLU(alpha=slope)
+
+
 class SpectralSR_MLP(Model):
     """SpectraLift 6-hidden-layer residual spectral lifting MLP."""
 
@@ -419,12 +426,12 @@ class SpectralSR_MLP(Model):
         super().__init__()
         self.num_outputs = int(num_outputs)
 
-        self.layer1 = Dense(hidden_size, activation=LeakyReLU(alpha=0.3), dtype=tf.float32)
-        self.layer2 = Dense(hidden_size, activation=LeakyReLU(alpha=0.3), dtype=tf.float32)
-        self.layer3 = Dense(hidden_size, activation=LeakyReLU(alpha=0.3), dtype=tf.float32)
-        self.layer4 = Dense(hidden_size, activation=LeakyReLU(alpha=0.3), dtype=tf.float32)
-        self.layer5 = Dense(hidden_size, activation=LeakyReLU(alpha=0.3), dtype=tf.float32)
-        self.layer6 = Dense(hidden_size, activation=LeakyReLU(alpha=0.3), dtype=tf.float32)
+        self.layer1 = Dense(hidden_size, activation=_make_leaky_relu(0.3), dtype=tf.float32)
+        self.layer2 = Dense(hidden_size, activation=_make_leaky_relu(0.3), dtype=tf.float32)
+        self.layer3 = Dense(hidden_size, activation=_make_leaky_relu(0.3), dtype=tf.float32)
+        self.layer4 = Dense(hidden_size, activation=_make_leaky_relu(0.3), dtype=tf.float32)
+        self.layer5 = Dense(hidden_size, activation=_make_leaky_relu(0.3), dtype=tf.float32)
+        self.layer6 = Dense(hidden_size, activation=_make_leaky_relu(0.3), dtype=tf.float32)
 
         self.output_layer = Dense(self.num_outputs, activation="linear", dtype=tf.float32)
 
@@ -472,15 +479,13 @@ def train_spectral_mlp(
     # Build variables eagerly before @tf.function
     _ = model(lr_msi[:1, :1, :])
 
-    lr_var = tf.Variable(init_lr, trainable=False, dtype=tf.float32)
-    optimizer = tf.keras.optimizers.Adam(learning_rate=lr_var)
-    loss_fn = tf.keras.losses.MeanAbsoluteError()
+    optimizer = tf.keras.optimizers.Adam(learning_rate=float(init_lr))
 
     @tf.function
     def train_step(x_in, y_true):
         with tf.GradientTape() as tape:
             pred = model(x_in)
-            loss = loss_fn(y_true, pred)
+            loss = tf.reduce_mean(tf.abs(y_true - pred))
         grads = tape.gradient(loss, model.trainable_variables)
         optimizer.apply_gradients(zip(grads, model.trainable_variables))
         return loss
@@ -502,7 +507,10 @@ def train_spectral_mlp(
             restart_periods=restart_periods,
             damped_restarts=damped_restarts,
         )
-        lr_var.assign(lr)
+        if hasattr(optimizer.learning_rate, "assign"):
+            optimizer.learning_rate.assign(float(lr))
+        else:
+            optimizer.learning_rate = float(lr)
 
         if batch_size is None:
             last_loss = train_step(lr_msi, lr_hsi)
