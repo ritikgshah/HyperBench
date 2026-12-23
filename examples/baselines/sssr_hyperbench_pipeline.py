@@ -3,20 +3,22 @@
 """
 SSSR (Self-Supervised Spectral-Spatial Super-Resolution) + HyperBench v0.2 pipeline.
 
-Preserves the exact 3-layer `Dense` + `PReLU(0.25)` MLP (`int(C_hsi / 3)` ->
-`int(2 * C_hsi / 3)` -> `C_hsi`, `Adam(lr=1e-3)`, `MSE` loss, `epochs=2500`)
-while fixing v0.1 bugs:
-1. Replaces nested Python per-pixel loops with vectorized C-order NumPy reshapes
-   (100% element-for-element identical arrays) and compiles the full-batch
-   training step with `@tf.function`.
+Reference:
+    A. Rajaei, M. Dalla Mura, et al.,
+    "Hyperspectral and multispectral image fusion using a fast self-supervised spectral super-resolution approach,"
+    Scientific Reports, vol. 14, 2024.
+
+Matches the official `rajaei-arash/SSSR-HSI-MSI-Fusion` architecture and training regime:
+1. 3-layer `Dense` + channel-wise `PReLU(alpha_0=0.25)` MLP (`int(C_hsi / 3)` ->
+   `int(2 * C_hsi / 3)` -> `C_hsi`), `Adam(lr=1e-3)`, `MSE` loss, trained with
+   shuffled mini-batches of `batch_size=32` for `epochs=500` inside a single
+   `@tf.function`-compiled epoch loop.
 2. Matches HyperBench v0.2 `downsample_mode="system"` using symmetric-padded
    convolution with `inputs.psf` + `sampling_offset` subsampling (or zero-padded
    convolution + `ceil(scale / 2)` subsampling in legacy `downsample_mode="area"`).
-3. Fixes the v0.1 single-pixel FLOPs & current-memory delta bug (`sample_inputs[:1]`
-   on a 2D `(H*W, C_msi)` tensor): profiles full-image FLOPs on `[mrdatainput]`
-   (with an exact analytical fallback + separate `flops_per_pixel`), tracks true
-   peak GPU memory (`gpu_peak_memory_mb`), synchronizes GPU inference timing,
-   and clears the TF session cleanly after each case.
+3. Profiles full-image FLOPs on `[mrdatainput]` (with an exact analytical fallback
+   + separate `flops_per_pixel`), tracks true peak GPU memory (`gpu_peak_memory_mb`),
+   synchronizes GPU inference timing, and clears the TF session cleanly after each case.
 """
 
 from __future__ import annotations
@@ -160,10 +162,12 @@ def train_hsi_msi_model(
     mrdata: tf.Tensor,
     lrdata: tf.Tensor,
     *,
-    epochs: int = 2500,
+    epochs: int = 500,
+    batch_size: int = 32,
     learning_rate: float = 0.001,
     show_progress: bool = False,
 ) -> tf.keras.Model:
+    n_samples = int(mrdata.shape[0])
     c_msi = int(mrdata.shape[1])
     c_hsi = int(lrdata.shape[1])
 
@@ -171,24 +175,39 @@ def train_hsi_msi_model(
     _ = model(mrdata[:1])
 
     optimizer = tf.keras.optimizers.Adam(learning_rate=learning_rate)
-    loss_fn = tf.keras.losses.MeanSquaredError()
+    eff_bs = (
+        max(1, min(int(batch_size), n_samples))
+        if (batch_size and int(batch_size) > 0)
+        else max(1, n_samples)
+    )
+    n_steps = max(1, (n_samples + eff_bs - 1) // eff_bs)
 
     @tf.function
-    def train_step(x_in, y_true):
-        with tf.GradientTape() as tape:
-            preds = model(x_in, training=True)
-            loss = loss_fn(y_true, preds)
-        grads = tape.gradient(loss, model.trainable_variables)
-        optimizer.apply_gradients(zip(grads, model.trainable_variables))
-        return loss
+    def train_epoch(x_all, y_all):
+        perm = tf.random.shuffle(tf.range(n_samples, dtype=tf.int32))
+        x_shuf = tf.gather(x_all, perm)
+        y_shuf = tf.gather(y_all, perm)
+        epoch_loss = tf.constant(0.0, dtype=tf.float32)
+        for step in tf.range(n_steps):
+            start = step * eff_bs
+            end = tf.minimum(start + eff_bs, n_samples)
+            xb = x_shuf[start:end]
+            yb = y_shuf[start:end]
+            with tf.GradientTape() as tape:
+                preds = model(xb, training=True)
+                loss = tf.reduce_mean(tf.square(yb - preds))
+            grads = tape.gradient(loss, model.trainable_variables)
+            optimizer.apply_gradients(zip(grads, model.trainable_variables))
+            epoch_loss += loss
+        return epoch_loss / float(n_steps)
 
     iterator = range(int(epochs))
     pbar = tqdm(iterator, desc="SSSR Training") if show_progress else iterator
 
     last_loss = None
     for epoch_idx in pbar:
-        last_loss = train_step(mrdata, lrdata)
-        if show_progress and (epoch_idx % 100 == 0 or epoch_idx == epochs - 1):
+        last_loss = train_epoch(mrdata, lrdata)
+        if show_progress and (epoch_idx % 50 == 0 or epoch_idx == epochs - 1):
             pbar.set_postfix(loss=f"{float(last_loss.numpy()):.6f}")
 
     if last_loss is not None:
@@ -261,7 +280,8 @@ def run_pipeline(
     psf: Optional[np.ndarray] = None,
     metadata: Optional[dict] = None,
     *,
-    epochs: int = 2500,
+    epochs: int = 500,
+    batch_size: int = 32,
     learning_rate: float = 0.001,
     show_progress: bool = False,
 ):
@@ -295,6 +315,7 @@ def run_pipeline(
         mrdata,
         lrdata,
         epochs=int(epochs),
+        batch_size=int(batch_size),
         learning_rate=float(learning_rate),
         show_progress=show_progress,
     )
@@ -317,6 +338,7 @@ def run_pipeline(
     stats: dict[str, Any] = {
         "framework": "tensorflow",
         "epochs": int(epochs),
+        "batch_size": int(batch_size),
         "learning_rate": float(learning_rate),
         "training_time_sec": float(training_time),
         "inference_time_sec": float(inference_time),

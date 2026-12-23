@@ -4,10 +4,13 @@ SpectraLift + HyperBench v0.2 integration pipeline.
 Fixes included over v0.1:
 1. Off-by-one bug in ``cosine_restart`` learning-rate schedule fixed: epochs run
    ``0 .. epochs - 1`` with smooth cosine decay to ``min_lr`` at the end of every
-   period (no final-epoch spike back to ``max_lr = 1e-2``).
-2. Automatic per-scene LR schedule matching the published WHISPERS 2025 paper
-   when ``lr_schedule="paper_auto"`` (``one_cycle`` on DC Mall / KSC;
-   ``cosine_restart`` with 1 restart on Pavia U, 2 on Pavia C / Botswana, 5 on UH).
+   subcycle (no final-epoch ``2500 % 2500 == 0`` spike back to ``max_lr``).
+2. Exact WHISPERS 2025 notebook schedule and per-``(scene, r, c)`` learning-rate
+   resolution when ``lr_schedule="paper_auto"``:
+   - ``one_cycle`` on DC Mall and KSC;
+   - damped 4-subcycle ``cosine_restart`` with ``restart_periods=(500, 500, 500, 1000)``
+     and halving peak LR (``peak = max_lr / 2**cycle_idx``) on Pavia University,
+     Pavia Center, Botswana, and Houston.
 3. ``@tf.function``-compiled full-image training step (5x-8x faster on GPU with
    identical optimization math) and ``TF_FORCE_GPU_ALLOW_GROWTH`` friendly memory
    growth setup.
@@ -56,13 +59,15 @@ def _enable_tf_memory_growth() -> None:
 _enable_tf_memory_growth()
 
 
+WHISPERS_DAMPED_PERIODS = (500, 500, 500, 1000)
+
 SCENE_LR_SCHEDULES = {
     "dc_mall": ("one_cycle", 1),
     "ksc": ("one_cycle", 1),
-    "pavia_university": ("cosine_restart", 1),
-    "pavia_center": ("cosine_restart", 2),
-    "botswana": ("cosine_restart", 2),
-    "houston": ("cosine_restart", 5),
+    "pavia_university": ("cosine_restart", 4),
+    "pavia_center": ("cosine_restart", 4),
+    "botswana": ("cosine_restart", 4),
+    "houston": ("cosine_restart", 4),
 }
 
 _BANDS_TO_SCENE = {
@@ -75,21 +80,13 @@ _BANDS_TO_SCENE = {
 }
 
 
-def resolve_spectralift_schedule(
-    lr_schedule: str,
-    num_restarts: int,
-    metadata: dict | None,
-    num_hsi_bands: int,
-) -> tuple[str, int]:
-    """Resolve per-scene WHISPERS paper LR schedule when ``lr_schedule='paper_auto'``."""
-    if lr_schedule != "paper_auto":
-        return lr_schedule, num_restarts
-
+def _resolve_canonical_scene(metadata: dict | None, num_hsi_bands: int) -> str | None:
     scene_raw = str((metadata or {}).get("scene_name", "")).strip().lower()
     norm = scene_raw.replace("-", "_").replace(" ", "_")
     alias = {
         "dc": "dc_mall",
         "dc_data": "dc_mall",
+        "dc_mall": "dc_mall",
         "washington_dc_mall": "dc_mall",
         "ksc": "ksc",
         "kennedy_space_center": "ksc",
@@ -105,15 +102,130 @@ def resolve_spectralift_schedule(
         "uh": "houston",
         "houston": "houston",
     }.get(norm)
+    if alias is not None:
+        return alias
+    return _BANDS_TO_SCENE.get(int(num_hsi_bands))
 
-    if alias in SCENE_LR_SCHEDULES:
-        return SCENE_LR_SCHEDULES[alias]
 
-    by_bands = _BANDS_TO_SCENE.get(int(num_hsi_bands))
-    if by_bands in SCENE_LR_SCHEDULES:
-        return SCENE_LR_SCHEDULES[by_bands]
+def resolve_spectralift_schedule(
+    lr_schedule: str,
+    num_restarts: int,
+    metadata: dict | None,
+    num_hsi_bands: int,
+) -> tuple[str, int]:
+    """Resolve per-scene WHISPERS paper LR schedule family when ``lr_schedule='paper_auto'``."""
+    if lr_schedule != "paper_auto":
+        return lr_schedule, num_restarts
 
+    scene = _resolve_canonical_scene(metadata, num_hsi_bands)
+    if scene in SCENE_LR_SCHEDULES:
+        return SCENE_LR_SCHEDULES[scene]
     return "one_cycle", num_restarts
+
+
+def resolve_spectralift_hyperparams(
+    *,
+    lr_schedule: str,
+    initial_lr: float | str,
+    max_lr: float | str,
+    final_lr: float | str,
+    min_lr: float | str,
+    num_restarts: int,
+    restart_periods: tuple[int, ...] | list[int] | None,
+    damped_restarts: bool | str,
+    metadata: dict | None,
+    num_hsi_bands: int,
+    msi_band_count: int,
+    downsample_ratio: int,
+) -> dict:
+    """Resolve exact WHISPERS 2025 notebook LR hyperparameters per ``(scene, r, c)``."""
+    scene = _resolve_canonical_scene(metadata, num_hsi_bands)
+    r = int(downsample_ratio)
+    c = int(msi_band_count)
+
+    # Defaults matching WHISPERS 2025 notebooks
+    p_sched = "one_cycle"
+    p_init = 1e-3
+    p_max = 1e-2
+    p_final = 1e-6
+    p_min = 1e-5
+    p_restarts = int(num_restarts)
+    p_periods: tuple[int, ...] | None = None
+    p_damped = False
+
+    if scene == "dc_mall":
+        p_sched = "one_cycle"
+        p_max = 5e-3 if r >= 32 else 1e-2
+        p_init = 1e-4 if (r >= 32 or (c == 4 and r >= 8)) else 1e-3
+        p_final = 1e-6
+        p_restarts = 1
+    elif scene == "ksc":
+        p_sched = "one_cycle"
+        p_init = 1e-4
+        p_max = 5e-3
+        p_final = 1e-6
+        p_restarts = 1
+    elif scene == "pavia_university":
+        p_sched = "cosine_restart"
+        p_max = 2e-2 if r <= 8 else (1e-2 if r == 16 else 5e-3)
+        p_min = 1e-5
+        p_periods = WHISPERS_DAMPED_PERIODS
+        p_restarts = len(WHISPERS_DAMPED_PERIODS)
+        p_damped = True
+    elif scene == "pavia_center":
+        p_sched = "cosine_restart"
+        p_max = 2e-2 if r <= 8 else 1e-2
+        p_min = 1e-5
+        p_periods = WHISPERS_DAMPED_PERIODS
+        p_restarts = len(WHISPERS_DAMPED_PERIODS)
+        p_damped = True
+    elif scene == "botswana":
+        p_sched = "cosine_restart"
+        if c == 4:
+            p_max = 5e-3
+            p_min = 1e-4
+        else:
+            p_max = 1e-2
+            p_min = 5e-5
+        p_periods = WHISPERS_DAMPED_PERIODS
+        p_restarts = len(WHISPERS_DAMPED_PERIODS)
+        p_damped = True
+    elif scene == "houston":
+        p_sched = "cosine_restart"
+        p_max = 1e-2
+        p_min = 5e-5
+        p_periods = WHISPERS_DAMPED_PERIODS
+        p_restarts = len(WHISPERS_DAMPED_PERIODS)
+        p_damped = True
+
+    is_auto = lr_schedule == "paper_auto"
+    resolved_schedule = p_sched if is_auto else str(lr_schedule)
+    resolved_init = p_init if initial_lr == "paper_auto" else float(initial_lr)
+    resolved_max = p_max if max_lr == "paper_auto" else float(max_lr)
+    resolved_final = p_final if final_lr == "paper_auto" else float(final_lr)
+    resolved_min = p_min if min_lr == "paper_auto" else float(min_lr)
+    resolved_periods = (
+        tuple(int(x) for x in restart_periods)
+        if restart_periods is not None
+        else (p_periods if is_auto else None)
+    )
+    resolved_damped = p_damped if damped_restarts == "paper_auto" else bool(damped_restarts)
+    resolved_restarts = (
+        len(resolved_periods)
+        if resolved_periods is not None
+        else (p_restarts if is_auto else int(num_restarts))
+    )
+
+    return {
+        "lr_schedule": resolved_schedule,
+        "init_lr": float(resolved_init),
+        "max_lr": float(resolved_max),
+        "final_lr": float(resolved_final),
+        "min_lr": float(resolved_min),
+        "num_restarts": int(resolved_restarts),
+        "restart_periods": resolved_periods,
+        "damped_restarts": bool(resolved_damped),
+    }
 
 
 def numpy_to_tf(np_array):
@@ -155,6 +267,20 @@ def get_gpu_peak_memory_mb() -> float:
     return float("nan")
 
 
+def _scale_restart_periods(restart_periods: tuple[int, ...], epochs: int) -> list[int]:
+    """Scale subcycle lengths proportionally to ``epochs`` so the final epoch ends smoothly."""
+    total_ref = sum(int(p) for p in restart_periods)
+    if total_ref == epochs:
+        return [int(p) for p in restart_periods]
+    if epochs <= len(restart_periods):
+        return [1] * max(1, epochs)
+    scaled = [max(1, int(round(epochs * float(p) / float(total_ref)))) for p in restart_periods]
+    # Put any rounding delta into the final subcycle while keeping every subcycle >= 1
+    delta = epochs - sum(scaled)
+    scaled[-1] = max(1, scaled[-1] + delta)
+    return scaled
+
+
 def compute_learning_rate(
     epoch_idx: int,
     epochs: int,
@@ -165,10 +291,12 @@ def compute_learning_rate(
     final_lr: float,
     min_lr: float,
     num_restarts: int,
+    restart_periods: tuple[int, ...] | None = None,
+    damped_restarts: bool = False,
 ) -> float:
     """Compute learning rate for 0-based ``epoch_idx in [0, epochs - 1]``."""
     if epochs <= 1:
-        return float(init_lr)
+        return float(min_lr if lr_schedule == "cosine_restart" else init_lr)
 
     if lr_schedule == "one_cycle":
         up_steps = max(1.0, 0.3 * float(epochs))
@@ -179,17 +307,30 @@ def compute_learning_rate(
         return float(max_lr - (max_lr - final_lr) * progress)
 
     if lr_schedule == "cosine_restart":
-        restarts = max(1, int(num_restarts))
-        period = max(1, epochs // restarts)
-        # Keep any remainder epochs inside the final cycle rather than restarting at epoch == epochs - 1
-        cycle_idx = min(epoch_idx // period, restarts - 1)
-        cycle_start = cycle_idx * period
-        cycle_end = epochs if cycle_idx == restarts - 1 else (cycle_idx + 1) * period
-        cycle_len = max(1, cycle_end - cycle_start)
-        cur = epoch_idx - cycle_start
+        if restart_periods is not None and len(restart_periods) > 0:
+            periods = _scale_restart_periods(tuple(int(p) for p in restart_periods), epochs)
+        else:
+            restarts = max(1, int(num_restarts))
+            base_p = max(1, epochs // restarts)
+            periods = [base_p] * (restarts - 1) + [max(1, epochs - base_p * (restarts - 1))]
+
+        accumulated = 0
+        cycle_idx = len(periods) - 1
+        cur = max(0, epoch_idx)
+        cycle_len = periods[-1]
+        for idx, seg_len in enumerate(periods):
+            if epoch_idx < accumulated + seg_len or idx == len(periods) - 1:
+                cycle_idx = idx
+                cur = min(max(0, epoch_idx - accumulated), max(0, seg_len - 1))
+                cycle_len = seg_len
+                break
+            accumulated += seg_len
+
+        peak = float(max_lr) / float(2**cycle_idx) if damped_restarts else float(max_lr)
+        peak = max(float(min_lr), peak)
         denom = max(1, cycle_len - 1)
         cos_decay = 0.5 * (1.0 + math.cos(math.pi * float(cur) / float(denom)))
-        return float(min_lr + (max_lr - min_lr) * cos_decay)
+        return float(min_lr + (peak - float(min_lr)) * cos_decay)
 
     return float(init_lr)
 
@@ -319,6 +460,8 @@ def train_spectral_mlp(
     final_lr: float = 1e-6,
     min_lr: float = 1e-6,
     num_restarts: int = 1,
+    restart_periods: tuple[int, ...] | None = None,
+    damped_restarts: bool = False,
     hidden_size: int = 64,
     batch_size: int | None = None,
     show_progress: bool = False,
@@ -356,6 +499,8 @@ def train_spectral_mlp(
             final_lr=final_lr,
             min_lr=min_lr,
             num_restarts=num_restarts,
+            restart_periods=restart_periods,
+            damped_restarts=damped_restarts,
         )
         lr_var.assign(lr)
 
@@ -392,11 +537,13 @@ def run_pipeline(
     psf=None,
     metadata=None,
     lr_schedule: str = "paper_auto",
-    initial_lr: float = 1e-3,
-    max_lr: float = 1e-2,
-    final_lr: float = 1e-6,
-    min_lr: float = 1e-6,
+    initial_lr: float | str = "paper_auto",
+    max_lr: float | str = "paper_auto",
+    final_lr: float | str = "paper_auto",
+    min_lr: float | str = "paper_auto",
     num_restarts: int = 2,
+    restart_periods: tuple[int, ...] | list[int] | None = None,
+    damped_restarts: bool | str = "paper_auto",
     sin_hidden_size: int = 64,
     num_epochs: int = 2500,
     training_batch_size: int | None = None,
@@ -407,11 +554,24 @@ def run_pipeline(
     _ = psf
     reset_gpu_peak_memory()
 
-    resolved_schedule, resolved_restarts = resolve_spectralift_schedule(
-        lr_schedule,
-        num_restarts,
-        metadata,
-        num_hsi_bands=int(LR_HSI.shape[-1]),
+    meta = metadata or {}
+    h_hr, _, c_msi = HR_MSI.shape
+    h_lr, _, c_hsi = LR_HSI.shape
+    ratio = int(meta.get("downsample_ratio", max(1, int(h_hr) // max(1, int(h_lr)))))
+
+    hp = resolve_spectralift_hyperparams(
+        lr_schedule=lr_schedule,
+        initial_lr=initial_lr,
+        max_lr=max_lr,
+        final_lr=final_lr,
+        min_lr=min_lr,
+        num_restarts=num_restarts,
+        restart_periods=restart_periods,
+        damped_restarts=damped_restarts,
+        metadata=meta,
+        num_hsi_bands=int(c_hsi),
+        msi_band_count=int(c_msi),
+        downsample_ratio=ratio,
     )
 
     training_start = time.perf_counter()
@@ -421,12 +581,14 @@ def run_pipeline(
         lr_msi,
         lr_hsi,
         epochs=num_epochs,
-        lr_schedule=resolved_schedule,
-        init_lr=initial_lr,
-        max_lr=max_lr,
-        final_lr=final_lr,
-        min_lr=min_lr,
-        num_restarts=resolved_restarts,
+        lr_schedule=hp["lr_schedule"],
+        init_lr=hp["init_lr"],
+        max_lr=hp["max_lr"],
+        final_lr=hp["final_lr"],
+        min_lr=hp["min_lr"],
+        num_restarts=hp["num_restarts"],
+        restart_periods=hp["restart_periods"],
+        damped_restarts=hp["damped_restarts"],
         hidden_size=sin_hidden_size,
         batch_size=training_batch_size,
         show_progress=show_progress,
@@ -458,8 +620,12 @@ def run_pipeline(
 
     stats = {
         "framework": "tensorflow",
-        "lr_schedule": resolved_schedule,
-        "num_restarts": int(resolved_restarts),
+        "lr_schedule": hp["lr_schedule"],
+        "num_restarts": int(hp["num_restarts"]),
+        "damped_restarts": bool(hp["damped_restarts"]),
+        "init_lr": float(hp["init_lr"]),
+        "max_lr": float(hp["max_lr"]),
+        "min_lr": float(hp["min_lr"]),
         "training_time_sec": float(training_time),
         "inference_time_sec": float(inference_time),
         "num_parameters": int(num_params),

@@ -1,9 +1,10 @@
 """
 SpectraMorph + HyperBench v0.2 integration pipeline.
 
-Preserves the exact published SpectraMorph (IEEE ICASSP 2026) algorithm and
+Preserves the exact published SpectraMorph (IEEE ICASSP 2026) algorithm,
 per-scene endmember counts ``K`` ({DC Mall: 7, KSC: 13, Pavia U: 9, Pavia C: 9,
-Botswana: 14}) while fixing the v0.1 integration bugs:
+Botswana: 14, Houston: 20}), and per-``(scene, r, c)`` one-cycle learning rates
+while fixing the v0.1 integration bugs:
 1. Fixes ``NameError: downsample_image`` when ``spec_prior=True`` (and safely
    guards small spatial dimensions).
 2. Fixes horizontal spatial drift in Coarse Spectral Prior (CSP) coordinate
@@ -76,20 +77,13 @@ _BANDS_TO_SCENE = {
 }
 
 
-def resolve_paper_endmembers(
-    num_endmembers: int | str | None,
-    metadata: dict | None,
-    num_hsi_bands: int,
-) -> int:
-    """Resolve the ICASSP repo's per-scene endmember count ``K`` when ``'paper_auto'``."""
-    if isinstance(num_endmembers, int) and num_endmembers > 0:
-        return int(num_endmembers)
-
+def _resolve_canonical_scene(metadata: dict | None, num_hsi_bands: int) -> str | None:
     scene_raw = str((metadata or {}).get("scene_name", "")).strip().lower()
     norm = scene_raw.replace("-", "_").replace(" ", "_")
     alias = {
         "dc": "dc_mall",
         "dc_data": "dc_mall",
+        "dc_mall": "dc_mall",
         "washington_dc_mall": "dc_mall",
         "ksc": "ksc",
         "kennedy_space_center": "ksc",
@@ -105,15 +99,51 @@ def resolve_paper_endmembers(
         "uh": "houston",
         "houston": "houston",
     }.get(norm)
+    if alias is not None:
+        return alias
+    return _BANDS_TO_SCENE.get(int(num_hsi_bands))
 
-    if alias in SCENE_PAPER_ENDMEMBERS:
-        return SCENE_PAPER_ENDMEMBERS[alias]
 
-    by_bands = _BANDS_TO_SCENE.get(int(num_hsi_bands))
-    if by_bands in SCENE_PAPER_ENDMEMBERS:
-        return SCENE_PAPER_ENDMEMBERS[by_bands]
+def resolve_paper_endmembers(
+    num_endmembers: int | str | None,
+    metadata: dict | None,
+    num_hsi_bands: int,
+) -> int:
+    """Resolve the ICASSP repo's per-scene endmember count ``K`` when ``'paper_auto'``."""
+    if isinstance(num_endmembers, int) and num_endmembers > 0:
+        return int(num_endmembers)
 
+    scene = _resolve_canonical_scene(metadata, num_hsi_bands)
+    if scene in SCENE_PAPER_ENDMEMBERS:
+        return SCENE_PAPER_ENDMEMBERS[scene]
     return 7
+
+
+def resolve_spectramorph_lrs(
+    *,
+    init_lr: float | str,
+    max_lr: float | str,
+    metadata: dict | None,
+    num_hsi_bands: int,
+    msi_band_count: int,
+    downsample_ratio: int,
+) -> tuple[float, float]:
+    """Resolve exact ICASSP 2026 notebook `(init_lr, max_lr)` per `(scene, r, c)`."""
+    scene = _resolve_canonical_scene(metadata, num_hsi_bands)
+    r = int(downsample_ratio)
+    c = int(msi_band_count)
+
+    paper_max = 5e-3 if r >= 32 else 1e-2
+    if r >= 32:
+        paper_init = 1e-4
+    elif c == 4 and (scene == "ksc" or r >= 8):
+        paper_init = 1e-4
+    else:
+        paper_init = 1e-3
+
+    resolved_init = paper_init if init_lr == "paper_auto" else float(init_lr)
+    resolved_max = paper_max if max_lr == "paper_auto" else float(max_lr)
+    return float(resolved_init), float(resolved_max)
 
 
 def numpy_to_tf(np_array):
@@ -458,8 +488,8 @@ def run_pipeline(
     metadata=None,
     num_endmembers: int | str | None = "paper_auto",
     epochs: int = 2500,
-    init_lr: float = 1e-3,
-    max_lr: float = 1e-2,
+    init_lr: float | str = "paper_auto",
+    max_lr: float | str = "paper_auto",
     final_lr: float = 1e-6,
     hidden_size: int = 1024,
     spec_prior: bool | str = "auto",
@@ -472,13 +502,26 @@ def run_pipeline(
     _ = psf
     reset_gpu_peak_memory()
 
+    meta = metadata or {}
+    h_hr, _, c_msi = HR_MSI.shape
+    h_lr, _, c_hsi = LR_HSI.shape
+    ratio = int(meta.get("downsample_ratio", max(1, int(h_hr) // max(1, int(h_lr)))))
+
     resolved_k = resolve_paper_endmembers(
         num_endmembers,
-        metadata,
-        num_hsi_bands=int(LR_HSI.shape[-1]),
+        meta,
+        num_hsi_bands=int(c_hsi),
+    )
+    resolved_init_lr, resolved_max_lr = resolve_spectramorph_lrs(
+        init_lr=init_lr,
+        max_lr=max_lr,
+        metadata=meta,
+        num_hsi_bands=int(c_hsi),
+        msi_band_count=int(c_msi),
+        downsample_ratio=ratio,
     )
     use_spec_prior = (
-        (int(HR_MSI.shape[-1]) == 1)
+        (int(c_msi) == 1)
         if spec_prior == "auto"
         else bool(spec_prior)
     )
@@ -499,8 +542,8 @@ def run_pipeline(
         lr_lr_hsi,
         endmember_signatures,
         epochs=epochs,
-        init_lr=init_lr,
-        max_lr=max_lr,
+        init_lr=resolved_init_lr,
+        max_lr=resolved_max_lr,
         final_lr=final_lr,
         hidden_size=hidden_size,
         batch_size=training_batch_size,
@@ -537,6 +580,8 @@ def run_pipeline(
         "framework": "tensorflow",
         "num_endmembers": int(resolved_k),
         "spec_prior": bool(use_spec_prior),
+        "init_lr": float(resolved_init_lr),
+        "max_lr": float(resolved_max_lr),
         "training_time_sec": float(training_time),
         "inference_time_sec": float(inference_time),
         "num_parameters": int(num_params),

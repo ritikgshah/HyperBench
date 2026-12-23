@@ -406,8 +406,155 @@ def _make_fast_method_kwargs(method_name: str) -> dict:
             "inner_K": 1,
         }
     if method_name == "SSSR":
-        return {"epochs": 2}
+        return {"epochs": 2, "batch_size": 16}
     raise ValueError(method_name)
+
+
+def test_official_method_fidelity_contracts():
+    """Verify official repo/paper fidelity fixes for C2FF, SpectraLift, and SpectraMorph."""
+    import sys
+    import torch
+
+    repo_root = Path(__file__).resolve().parents[1]
+    examples_dir = str(repo_root / "examples")
+    if examples_dir not in sys.path:
+        sys.path.insert(0, examples_dir)
+
+    from SpectraLift.spectralift_hyperbench_pipeline import (
+        WHISPERS_DAMPED_PERIODS,
+        compute_learning_rate,
+        resolve_spectralift_hyperparams,
+    )
+    from SpectraMorph.spectramorph_hyperbench_pipeline import resolve_spectramorph_lrs
+    from baselines.c2ff_hyperbench_pipeline import (
+        RefinementNet,
+        SpectralSRWrapper,
+        partition_srf_band_groups,
+    )
+
+    # 1. C2FF SRF-guided group-by-group SDG (including non-monotonic argmax & empty MS group)
+    srf_np = np.zeros((4, 7), dtype=np.float32)
+    # Band 0 & 5 -> MS 0; Band 1, 2, 6 -> MS 2; Band 3, 4 -> MS 3; MS 1 wins 0 HS bands!
+    srf_np[0, [0, 5]] = 0.5
+    srf_np[2, [1, 2, 6]] = 1.0 / 3.0
+    srf_np[3, [3, 4]] = 0.5
+    groups = partition_srf_band_groups(srf_np, ms_band=4, hs_band=7)
+    assert [len(g) for g in groups] == [2, 0, 3, 2]
+    assert sum(len(g) for g in groups) == 7
+
+    wrapper = SpectralSRWrapper(groups, RefinementNet(7, 7, block_num=1), hs_band=7)
+    assert len(wrapper.subnets) == 3
+    x_msi = torch.rand(1, 4, 8, 8)
+    y_hsi = wrapper(x_msi)
+    assert y_hsi.shape == (1, 7, 8, 8)
+
+    # 2. SpectraLift WHISPERS 2025 damped [500, 500, 500, 1000] cosine schedule & non-spiking end
+    hp_pavia = resolve_spectralift_hyperparams(
+        lr_schedule="paper_auto",
+        initial_lr="paper_auto",
+        max_lr="paper_auto",
+        final_lr="paper_auto",
+        min_lr="paper_auto",
+        num_restarts=2,
+        restart_periods=None,
+        damped_restarts="paper_auto",
+        metadata={"scene_name": "pavia_university"},
+        num_hsi_bands=103,
+        msi_band_count=4,
+        downsample_ratio=8,
+    )
+    assert hp_pavia["lr_schedule"] == "cosine_restart"
+    assert hp_pavia["max_lr"] == pytest.approx(2e-2)
+    assert hp_pavia["min_lr"] == pytest.approx(1e-5)
+    assert hp_pavia["restart_periods"] == WHISPERS_DAMPED_PERIODS
+    assert hp_pavia["damped_restarts"] is True
+
+    lr_0 = compute_learning_rate(
+        0,
+        2500,
+        lr_schedule="cosine_restart",
+        init_lr=1e-3,
+        max_lr=2e-2,
+        final_lr=1e-6,
+        min_lr=1e-5,
+        num_restarts=4,
+        restart_periods=WHISPERS_DAMPED_PERIODS,
+        damped_restarts=True,
+    )
+    lr_500 = compute_learning_rate(
+        500,
+        2500,
+        lr_schedule="cosine_restart",
+        init_lr=1e-3,
+        max_lr=2e-2,
+        final_lr=1e-6,
+        min_lr=1e-5,
+        num_restarts=4,
+        restart_periods=WHISPERS_DAMPED_PERIODS,
+        damped_restarts=True,
+    )
+    lr_1500 = compute_learning_rate(
+        1500,
+        2500,
+        lr_schedule="cosine_restart",
+        init_lr=1e-3,
+        max_lr=2e-2,
+        final_lr=1e-6,
+        min_lr=1e-5,
+        num_restarts=4,
+        restart_periods=WHISPERS_DAMPED_PERIODS,
+        damped_restarts=True,
+    )
+    lr_2499 = compute_learning_rate(
+        2499,
+        2500,
+        lr_schedule="cosine_restart",
+        init_lr=1e-3,
+        max_lr=2e-2,
+        final_lr=1e-6,
+        min_lr=1e-5,
+        num_restarts=4,
+        restart_periods=WHISPERS_DAMPED_PERIODS,
+        damped_restarts=True,
+    )
+    assert lr_0 == pytest.approx(2e-2)
+    assert lr_500 == pytest.approx(1e-2)
+    assert lr_1500 == pytest.approx(2.5e-3)
+    assert lr_2499 == pytest.approx(1e-5)
+
+    # 3. SpectraMorph ICASSP 2026 per-(scene, r, c) learning rates
+    assert resolve_spectramorph_lrs(
+        init_lr="paper_auto",
+        max_lr="paper_auto",
+        metadata={"scene_name": "dc_mall"},
+        num_hsi_bands=191,
+        msi_band_count=4,
+        downsample_ratio=4,
+    ) == pytest.approx((1e-3, 1e-2))
+    assert resolve_spectramorph_lrs(
+        init_lr="paper_auto",
+        max_lr="paper_auto",
+        metadata={"scene_name": "dc_mall"},
+        num_hsi_bands=191,
+        msi_band_count=4,
+        downsample_ratio=8,
+    ) == pytest.approx((1e-4, 1e-2))
+    assert resolve_spectramorph_lrs(
+        init_lr="paper_auto",
+        max_lr="paper_auto",
+        metadata={"scene_name": "ksc"},
+        num_hsi_bands=176,
+        msi_band_count=4,
+        downsample_ratio=4,
+    ) == pytest.approx((1e-4, 1e-2))
+    assert resolve_spectramorph_lrs(
+        init_lr="paper_auto",
+        max_lr="paper_auto",
+        metadata={"scene_name": "pavia_university"},
+        num_hsi_bands=103,
+        msi_band_count=4,
+        downsample_ratio=32,
+    ) == pytest.approx((1e-4, 5e-3))
 
 
 @pytest.mark.parametrize(

@@ -7,8 +7,9 @@ Reference:
     L. Liu, J. Wang, E. Zhang, B. Li, X. Zhu, Y. Zhang, and J. Peng,
     "Blind Hyperspectral Image Fusion via Modality-Invariant Autoencoder," 2022/2023.
 
-Preserves the exact architecture and per-scene hyperparameters used in the
-benchmark studies (`stage=3, max_iter=5000, lr=5e-3, lam_A=1, lam_B=1, lam_C=1e-3`,
+Preserves the exact architecture and per-scene hyperparameters of the official
+`liuofficial/MIAE` repository and IEEE TGRS 2022 paper (`stage=3, max_iter=10000,
+lr=5e-3, lam_A=1, lam_B=1, lam_C=1e-3`, `1000` hold + `9000` linear LR decay to `0`,
 `edm_num={DC Mall: 30, Botswana: 30, KSC: 80, Pavia U: 80, Pavia C: 80}`) while
 fixing v0.1 forward-operator coupling:
 1. Under ``downsample_mode="system"`` (HyperBench v0.2 default), ``BlurDown``
@@ -287,7 +288,7 @@ def run_pipeline(
     *,
     edm_num: int | str | None = "paper_auto",
     stage: int = 3,
-    max_iter: int = 5000,
+    max_iter: int = 10000,
     lr: float = 0.005,
     lam_A: float = 1.0,
     lam_B: float = 1.0,

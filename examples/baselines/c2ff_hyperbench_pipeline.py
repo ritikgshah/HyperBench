@@ -1,23 +1,26 @@
 # Author: Ritik Shah
 
 """
-C2FF (Coarse-to-Fine Unsupervised Hyperspectral Super-Resolution) + HyperBench v0.2 pipeline.
+C2FF / UMC2FF (Coarse-to-Fine Unsupervised Hyperspectral Super-Resolution) + HyperBench v0.2 pipeline.
 
-Preserves the exact published benchmark architecture and training schedule
-(`MSAF` + per-band `SDG` subnets + `refinement`, `niter2_SPe=5000`,
-`niter_decay2_SPe=5000`, `lr=4e-3`, `L1Loss`) while fixing v0.1 forward-model
-coupling:
-1. Synthesizes `lr_msi_fhsi_est` directly from `inputs.srf` (`LR_HSI @ srf.T`)
-   instead of re-synthesizing a mismatched stretched `fwhm=4.3` SRF.
-2. Synthesizes `lr_msi_fmsi_est` using HyperBench v0.2 symmetric-padded
-   convolution with `inputs.psf` + `sampling_offset` subsampling when
-   `downsample_mode="system"` (or zero-padded convolution + `area` downsampling
-   in legacy `downsample_mode="area"`).
-3. Combines all disjoint `Adam(..., lr=4e-3, weight_decay=0)` parameter tensors
+Reference:
+    J. Li, K. Zheng, L. Gao, Z. Han, Z. Li, and J. Chanussot,
+    "Unsupervised Multisensor Coarse-to-Fine Fusion for Hyperspectral Imagery Super-Resolution,"
+    IEEE Geoscience and Remote Sensing Letters (GRSL), vol. 20, 2023.
+
+Matches the official `JiaxinLiCAS/UMC2FF_GRSL` architecture and training schedule:
+1. Embeds `inputs.srf` into `SDG` by partitioning the `C_hsi` bands into `c` disjoint
+   groups via `srf.argmax` (`1 -> 5 -> |G_i|` per active MSI band) followed by
+   `RefinementNet` (`C -> 30 -> SpectralResBlock(30) -> C`).
+2. Initializes `MSAF`, `SDG`, and `RefinementNet` Conv2d weights with
+   `kaiming_normal_(a=0, mode="fan_in")` and zero biases, and trains with
+   `niter2_SPe=7000`, `niter_decay2_SPe=7000`, `lr=4e-3`, `L1Loss` (zero GT leakage).
+3. Synthesizes `lr_msi_fhsi_est` (`LR_HSI @ srf.T`) and `lr_msi_fmsi_est` (using
+   HyperBench v0.2 symmetric-padded convolution with `inputs.psf` + `sampling_offset`
+   subsampling, clamped to `[0, 1]` matching `BlindNet.forward`).
+4. Combines all disjoint `Adam(..., lr=4e-3, weight_decay=0)` parameter tensors
    into a single optimizer + scheduler step (mathematically identical per-element
-   Adam updates, eliminating up to 17 redundant Python optimizer loops per step).
-4. Reports GPU-synchronized timings, true peak CUDA memory, and `fvcore` FLOPs
-   (with exact analytical Conv2d fallback).
+   Adam updates) and reports GPU-synchronized timings, peak VRAM, and FLOPs.
 """
 
 from __future__ import annotations
@@ -133,7 +136,7 @@ class MSAF(nn.Module):
 
 
 class SDG(nn.Module):
-    """Per-band spectral up-projection sub-network (1 MSI band -> HS bands)."""
+    """SRF-guided spectral up-projection sub-network (1 MSI band -> |G_i| HS bands)."""
 
     def __init__(self, input_channel: int, output_channel: int):
         super().__init__()
@@ -148,23 +151,63 @@ class SDG(nn.Module):
         return self.conv(x)
 
 
-class SpectralSRWrapper(nn.Module):
-    """Inference network mapping HR_MSI -> HR_HSI (`SDG` subnets + `RefinementNet`)."""
+def init_weights_kaiming(module: nn.Module) -> None:
+    """Apply official `UMC2FF_GRSL` Kaiming-normal fan-in weight init + zero bias."""
+    for m in module.modules():
+        if isinstance(m, (nn.Conv2d, nn.Linear)):
+            nn.init.kaiming_normal_(m.weight.data, a=0, mode="fan_in")
+            if m.bias is not None:
+                nn.init.constant_(m.bias.data, 0.0)
 
-    def __init__(self, subnets: nn.ModuleList, refinement: RefinementNet):
+
+def partition_srf_band_groups(srf_np: np.ndarray, ms_band: int, hs_band: int) -> list[np.ndarray]:
+    """Partition `0..hs_band-1` into `ms_band` disjoint groups by maximum SRF response."""
+    arr = np.asarray(srf_np, dtype=np.float32)
+    if arr.shape == (ms_band, hs_band):
+        max_ms_per_hs = np.argmax(arr, axis=0)
+    elif arr.shape == (hs_band, ms_band):
+        max_ms_per_hs = np.argmax(arr, axis=1)
+    else:
+        raise ValueError(
+            f"Expected SRF shape ({ms_band}, {hs_band}) or ({hs_band}, {ms_band}), got {arr.shape}."
+        )
+    return [np.where(max_ms_per_hs == i)[0].astype(np.int64) for i in range(ms_band)]
+
+
+class SpectralSRWrapper(nn.Module):
+    """Inference network mapping HR_MSI -> HR_HSI (SRF-grouped `SDG` subnets + `RefinementNet`)."""
+
+    def __init__(
+        self,
+        band_groups: list[np.ndarray],
+        refinement: RefinementNet,
+        hs_band: int,
+    ):
         super().__init__()
-        self.subnets = subnets
+        self.hs_band = int(hs_band)
+        self.active_ms_indices = [i for i, g in enumerate(band_groups) if len(g) > 0]
+        self.subnets = nn.ModuleList(
+            [SDG(1, int(len(band_groups[i]))) for i in self.active_ms_indices]
+        )
+        init_weights_kaiming(self.subnets)
         self.refinement = refinement
 
+        perm = np.concatenate([band_groups[i] for i in self.active_ms_indices], axis=0)
+        if perm.shape != (self.hs_band,):
+            raise ValueError(f"SRF band groups covered {perm.shape[0]} bands instead of {self.hs_band}.")
+        inv_perm = np.argsort(perm).astype(np.int64)
+        self.is_identity_perm = bool(np.array_equal(inv_perm, np.arange(self.hs_band, dtype=np.int64)))
+        self.register_buffer("inv_perm", torch.from_numpy(inv_perm), persistent=False)
+
     def forward(self, hr_msi: torch.Tensor) -> torch.Tensor:
-        ms_band = int(hr_msi.shape[1])
-        scale = 1.0 / float(ms_band)
-        acc: Optional[torch.Tensor] = None
-        for i in range(ms_band):
-            out_i = self.subnets[i](hr_msi[:, i : i + 1, :, :])
-            acc = out_i if acc is None else (acc + out_i)
-        assert acc is not None
-        return self.refinement(acc * scale)
+        chunks = [
+            self.subnets[slot](hr_msi[:, ms_i : ms_i + 1, :, :])
+            for slot, ms_i in enumerate(self.active_ms_indices)
+        ]
+        coarse = torch.cat(chunks, dim=1)
+        if not self.is_identity_perm:
+            coarse = coarse[:, self.inv_perm, :, :]
+        return self.refinement(coarse)
 
 
 def _count_wrapper_flops_analytical(wrapper: SpectralSRWrapper, h: int, w: int) -> int:
@@ -219,8 +262,8 @@ def run_pipeline(
     psf: Optional[np.ndarray] = None,
     metadata: Optional[dict] = None,
     *,
-    niter2_SPe: int = 5000,
-    niter_decay2_SPe: int = 5000,
+    niter2_SPe: int = 7000,
+    niter_decay2_SPe: int = 7000,
     lr_stage2_SPe: float = 4e-3,
     block_num: int = 1,
     device: str = "auto",
@@ -255,17 +298,25 @@ def run_pipeline(
 
     t_train_start = time.perf_counter()
 
-    # Exact spectral projection using inputs.srf (ms_band, hs_band)
-    lr_msi_fhsi_est = np.tensordot(lr_hsi_np, srf_np.T, axes=([2], [0])).astype(np.float32)
-    # Exact spatial projection using inputs.psf
-    lr_msi_fmsi_est = _build_lr_msi_fmsi(
-        hr_msi_np,
-        psf_np,
-        h_lr=h_lr,
-        w_lr=w_lr,
-        ratio=ratio,
-        downsample_mode=downsample_mode,
-        sampling_offset=sampling_offset,
+    # Exact spectral projection using inputs.srf (ms_band, hs_band), clamped to [0, 1] per BlindNet.forward
+    lr_msi_fhsi_est = np.clip(
+        np.tensordot(lr_hsi_np, srf_np.T, axes=([2], [0])).astype(np.float32),
+        0.0,
+        1.0,
+    )
+    # Exact spatial projection using inputs.psf, clamped to [0, 1] per BlindNet.forward
+    lr_msi_fmsi_est = np.clip(
+        _build_lr_msi_fmsi(
+            hr_msi_np,
+            psf_np,
+            h_lr=h_lr,
+            w_lr=w_lr,
+            ratio=ratio,
+            downsample_mode=downsample_mode,
+            sampling_offset=sampling_offset,
+        ),
+        0.0,
+        1.0,
     )
 
     lr_hsi_t = torch.from_numpy(np.ascontiguousarray(lr_hsi_np.transpose(2, 0, 1))[None, ...]).to(dev)
@@ -277,12 +328,15 @@ def run_pipeline(
         np.ascontiguousarray(lr_msi_fmsi_est.transpose(2, 0, 1))[None, ...]
     ).to(dev)
 
+    band_groups = partition_srf_band_groups(srf_np, ms_band=ms_band, hs_band=hs_band)
     msaf = MSAF(ms_band).to(dev)
-    subnets = nn.ModuleList([SDG(1, hs_band).to(dev) for _ in range(ms_band)])
-    refine = RefinementNet(hs_band, hs_band, block_num=block_num).to(dev)
-    wrapper = SpectralSRWrapper(subnets, refine).to(dev)
+    init_weights_kaiming(msaf)
 
-    all_params = list(msaf.parameters()) + list(subnets.parameters()) + list(refine.parameters())
+    refine = RefinementNet(hs_band, hs_band, block_num=block_num).to(dev)
+    init_weights_kaiming(refine)
+    wrapper = SpectralSRWrapper(band_groups, refine, hs_band=hs_band).to(dev)
+
+    all_params = list(msaf.parameters()) + list(wrapper.parameters())
     optimizer = optim.Adam(all_params, lr=lr_stage2_SPe)
 
     n_hold = int(niter2_SPe)
@@ -347,6 +401,7 @@ def run_pipeline(
         "framework": "pytorch",
         "niter2_SPe": int(n_hold),
         "niter_decay2_SPe": int(n_decay),
+        "srf_group_sizes": [int(len(g)) for g in band_groups],
         "training_time_sec": float(training_time),
         "inference_time_sec": float(inference_time),
         "num_parameters": int(inference_params),
@@ -357,7 +412,7 @@ def run_pipeline(
         "gpu_peak_memory_mb": float(peak_mem_mb),
     }
 
-    del msaf, subnets, refine, wrapper, optimizer, scheduler
+    del msaf, refine, wrapper, optimizer, scheduler
     del lr_hsi_t, hr_msi_t, lr_msi_fhsi_t, lr_msi_fmsi_t, hr_hsi_est
     gc.collect()
     if dev.type == "cuda":

@@ -3,13 +3,19 @@
 """
 SDP (Spectral Diffusion Prior for Unsupervised HSI Super-Resolution) + HyperBench v0.2 pipeline.
 
-Preserves the exact two-stage algorithm and per-scene hyperparameters used in the
-benchmark studies:
-- Stage 1 (`train_sdm`): 30,000 updates, `batch_size=512, lr=1e-2, layers=4,
-  hidden=512, timesteps=1000`, linear beta schedule on `LR_HSI` pixel spectra.
-- Stage 2 (`reconstruct_hsi`): 1,000 reverse diffusion timesteps, `inner_K=3`,
-  `lam_A=0.1, lam_B=1.0, gamma=1e-3`, and `sdp_lr = 0.0025` on DC Mall vs.
-  `0.001` on Pavia University, Pavia Center, Botswana, and KSC.
+Reference:
+    J. Liu, Z. Wu, and L. Xiao,
+    "A Spectral Diffusion Prior for Unsupervised Hyperspectral Image Super-Resolution,"
+    IEEE Transactions on Geoscience and Remote Sensing (TGRS), vol. 62, 2024.
+
+Matches the official `liuofficial/SDP` two-stage algorithm and per-scene hyperparameters:
+- Stage 1 (`train_sdm`): 30,000 updates, `batch_size=512, lr=1e-2, weight_decay=1e-6,
+  layers=5` (4 hidden + 1 output), `hidden=512, timesteps=1000`, `xavier_normal_`
+  weight initialization, linear beta schedule, and `EMA(decay=0.999)` shadow weights.
+- Stage 2 (`reconstruct_hsi`): 1,000 reverse diffusion timesteps from `torch.ones`
+  initialization, `inner_K=3`, `lam_A=0.1, lam_B=1.0, lam_C=1e-6, gamma=1e-3`,
+  `EMA(decay=0.9)` output averaging, and `sdp_lr = 0.0025` on DC Mall vs. `0.001`
+  on Pavia University, Pavia Center, Botswana, and KSC.
 
 Key v0.2 improvements (mathematically identical optimization):
 1. Symmetric/reflect-padded flipped-kernel `BlurDown` matching HyperBench v0.2's
@@ -324,6 +330,15 @@ class SpecDiffusionNet(nn.Module):
             dropout=0.001,
         ).make_model()
         self.diff = GaussianDiffusion(self.net, self.timesteps)
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        """Match official `SDP.py` `SpecDiffusionNet._init_weights()` (`xavier_normal_` + zero bias)."""
+        for m in self.modules():
+            if isinstance(m, (nn.Conv2d, nn.Linear)):
+                init.xavier_normal_(m.weight.data)
+                if m.bias is not None:
+                    init.constant_(m.bias.data, 0.0)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.diff.train_losses(x)
@@ -389,8 +404,10 @@ class BlurDown:
 class SDMConfig:
     epochs: int = 30000
     lr: float = 0.01
+    weight_decay: float = 1e-6
+    ema_decay: float = 0.999
     batch_size: int = 512
-    layers: int = 4
+    layers: int = 5
     hidden: int = 512
     timesteps: int = 1000
 
@@ -408,7 +425,7 @@ def train_sdm(
         cfg.hidden,
         cfg.timesteps,
     ).to(device)
-    opt = torch.optim.Adam(net.parameters(), lr=cfg.lr)
+    opt = torch.optim.Adam(net.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt,
         lambda i: 0.001 * max(1000.0 - i / 10.0, 1.0),
@@ -417,6 +434,14 @@ def train_sdm(
     spec_matrix = spec_matrix.to(device)
     n_pix = int(spec_matrix.size(0))
     bs = int(cfg.batch_size) if cfg.batch_size else n_pix
+
+    ema_decay = float(cfg.ema_decay)
+    ema_alpha = 1.0 - ema_decay
+    shadow: dict[str, torch.Tensor] = {
+        name: param.detach().clone()
+        for name, param in net.named_parameters()
+        if param.requires_grad
+    }
 
     net.train()
     iterator = trange(cfg.epochs, desc="SDM", dynamic_ncols=True) if show_progress else range(cfg.epochs)
@@ -427,8 +452,17 @@ def train_sdm(
         loss.backward()
         opt.step()
         sched.step()
+        with torch.no_grad():
+            for name, param in net.named_parameters():
+                if name in shadow:
+                    shadow[name].mul_(ema_decay).add_(param.data, alpha=ema_alpha)
         if show_progress:
             iterator.set_postfix(loss=f"{float(loss.item()):.3e}")  # type: ignore[attr-defined]
+
+    with torch.no_grad():
+        for name, param in net.named_parameters():
+            if name in shadow:
+                param.data.copy_(shadow[name])
 
     net.eval()
     for p in net.parameters():
@@ -451,6 +485,7 @@ def reconstruct_hsi(
     gamma: float = 1e-3,
     inner_K: int = 3,
     lr: float = 1e-3,
+    ema_decay: float = 0.9,
     pixel_chunk_size: int = 400_000,
     device: torch.device,
     show_progress: bool = False,
@@ -459,7 +494,11 @@ def reconstruct_hsi(
     H, W = int(msi_hr.shape[1]), int(msi_hr.shape[2])
     n_pixels = H * W
 
-    img = torch.rand(1, C_hs, H, W, device=device, requires_grad=True)
+    # Match official `SDP.py` Target.__init__ (`torch.ones`) + `EMA(model, 0.9)`
+    img = torch.ones(1, C_hs, H, W, device=device, requires_grad=True)
+    img_ema = img.detach().clone()
+    ema_d = float(ema_decay)
+    ema_a = 1.0 - ema_d
     opt = torch.optim.Adam([img], lr=lr, weight_decay=1e-6)
     blur = BlurDown(
         out_h=H_lr,
@@ -524,6 +563,8 @@ def reconstruct_hsi(
                 img.grad.add_(grad_x * clamp_mask)
                 opt.step()
                 img.data.clamp_(0.0, 1.0)
+                with torch.no_grad():
+                    img_ema.mul_(ema_d).add_(img.data, alpha=ema_a)
                 loss_acc += total_loss_val
             else:
                 spec = x.view(C_hs, n_pixels).transpose(0, 1)
@@ -534,12 +575,14 @@ def reconstruct_hsi(
                 loss.backward()
                 opt.step()
                 img.data.clamp_(0.0, 1.0)
+                with torch.no_grad():
+                    img_ema.mul_(ema_d).add_(img.data, alpha=ema_a)
                 loss_acc += float(loss.item())
 
         if show_progress:
             iterator.set_postfix(loss=f"{loss_acc / max(1, inner_K):7.3e}")  # type: ignore[attr-defined]
 
-    return img.detach().squeeze(0)
+    return img_ema.detach().squeeze(0)
 
 
 class SDPForwardWrapper(nn.Module):
@@ -638,11 +681,14 @@ def run_pipeline(
     *,
     sdm_epochs: int = 30000,
     sdm_lr: float = 1e-2,
+    sdm_weight_decay: float = 1e-6,
+    sdm_ema_decay: float = 0.999,
     sdm_batch_size: int = 512,
-    sdm_layers: int = 4,
+    sdm_layers: int = 5,
     sdm_hidden: int = 512,
     timesteps: int = 1000,
     sdp_lr: float | str | None = "paper_auto",
+    sdp_ema_decay: float = 0.9,
     inner_K: int = 3,
     lam_A: float = 0.1,
     lam_B: float = 1.0,
@@ -692,6 +738,8 @@ def run_pipeline(
     sdm_cfg = SDMConfig(
         epochs=int(sdm_epochs),
         lr=float(sdm_lr),
+        weight_decay=float(sdm_weight_decay),
+        ema_decay=float(sdm_ema_decay),
         batch_size=int(sdm_batch_size),
         layers=int(sdm_layers),
         hidden=int(sdm_hidden),
@@ -721,6 +769,7 @@ def run_pipeline(
         gamma=lam_gamma,
         inner_K=int(inner_K),
         lr=resolved_sdp_lr,
+        ema_decay=float(sdp_ema_decay),
         pixel_chunk_size=int(pixel_chunk_size),
         device=dev,
         show_progress=show_progress,

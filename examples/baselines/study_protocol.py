@@ -214,14 +214,14 @@ def estimate_job_l4_seconds(scene_name: str, method_name: str, num_cases: int) -
     elif method_name == "SpectraMorph":
         per_case = 6.0 * (0.5 + 0.5 * megapix_scale)
     elif method_name == "SSSR":
-        per_case = 4.0 * (0.6 + 0.4 * megapix_scale)
+        per_case = 6.0 * (0.4 + 0.6 * megapix_scale)
     elif method_name == "C2FF":
-        per_case = 16.0 * (0.5 + 0.5 * megapix_scale)
+        per_case = 18.0 * (0.6 + 0.4 * megapix_scale)
     elif method_name == "MIAE":
         edm_scale = 1.6 if SCENES_REGISTRY[scene_name]["bands"] in (102, 103, 176) else 1.0
-        per_case = 20.0 * megapix_scale * edm_scale
+        per_case = 36.0 * megapix_scale * edm_scale
     elif method_name == "SDP":
-        per_case = 58.0 * (0.15 + 0.85 * megapix_scale)
+        per_case = 68.0 * (0.15 + 0.85 * megapix_scale)
     else:
         per_case = 20.0 * megapix_scale
 
