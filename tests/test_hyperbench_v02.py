@@ -366,8 +366,19 @@ def test_cloud_cpu_prepare_gpu_reconstruct_cpu_score_split(tmp_path: Path):
         name="Dummy",
         add_batch_dim=False,
     )
-    gpu_res = run_benchmark(adapter, base_cfg)
+    started_events = []
+    finished_events = []
+    gpu_res = run_benchmark(
+        adapter,
+        base_cfg,
+        case_start_callback=started_events.append,
+        case_callback=finished_events.append,
+    )
     assert len(gpu_res.rows) == 4
+    assert len(started_events) == 4
+    assert len(finished_events) == 4
+    assert started_events[0]["case_id"] == "case_00000"
+    assert finished_events[0]["status"] == "success"
     assert "PSNR" not in gpu_res.rows[0]
 
     # Stage 3: Offline CPU metric scoring (including v1 legacy bridge columns)

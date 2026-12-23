@@ -16,11 +16,33 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import sys
 import time
+from typing import Any
+
+
+EVENT_PREFIX = "__HB_EVENT__:"
+
+
+def _json_safe(val: Any) -> Any:
+    if isinstance(val, float):
+        return None if (math.isnan(val) or math.isinf(val)) else val
+    if isinstance(val, (int, str, bool)) or val is None:
+        return val
+    if isinstance(val, (list, tuple)):
+        return [_json_safe(x) for x in val]
+    if isinstance(val, dict):
+        return {str(k): _json_safe(v) for k, v in val.items()}
+    return str(val)
+
+
+def _emit_event(event_type: str, **payload: Any) -> None:
+    msg = {"event": event_type, **{k: _json_safe(v) for k, v in payload.items()}}
+    print(f"{EVENT_PREFIX}{json.dumps(msg, allow_nan=False)}", flush=True)
 
 
 os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
@@ -80,7 +102,13 @@ def _stage_cache_locally(drive_cache_dir: Path, local_cache_root: Path | None, s
     t0 = time.perf_counter()
     shutil.copytree(drive_cache_dir, target)
     dt = time.perf_counter() - t0
-    print(f"  [Cache Stage] Copied {drive_cache_dir} -> {target} in {dt:.1f}s", flush=True)
+    _emit_event(
+        "cache_staged",
+        suite_name=suite,
+        scene_name=scene,
+        seconds=round(dt, 2),
+        target=str(target),
+    )
     return target
 
 
@@ -111,9 +139,14 @@ def execute_job(
             cid for cid in done_ids if (predictions_dir / f"{cid}.npz").exists()
         }
         if len(done_with_npz) >= expected_cases:
-            print(
-                f"[SKIP] {job['job_id']}: all {len(done_with_npz)}/{expected_cases} cases already complete.",
-                flush=True,
+            _emit_event(
+                "job_skip",
+                job_id=job["job_id"],
+                suite_name=suite_name,
+                scene_name=scene_name,
+                method_name=method_name,
+                done_cases=len(done_with_npz),
+                expected_cases=expected_cases,
             )
             return 0
 
@@ -144,17 +177,49 @@ def execute_job(
     adapter = build_method_adapter(method_name)
 
     t0 = time.perf_counter()
-    print(
-        f"[START] {job['job_id']} | cache={active_cache_dir} | out={timing_csv_path}",
-        flush=True,
+    _emit_event(
+        "job_start",
+        job_id=job["job_id"],
+        suite_name=suite_name,
+        scene_name=scene_name,
+        method_name=method_name,
+        expected_cases=expected_cases,
     )
-    results = run_benchmark(adapter, cfg)
+
+    def _on_case_start(info: dict) -> None:
+        _emit_event(
+            "case_start",
+            job_id=job["job_id"],
+            suite_name=suite_name,
+            **info,
+        )
+
+    def _on_case_done(row: dict) -> None:
+        _emit_event(
+            "case_done",
+            job_id=job["job_id"],
+            suite_name=suite_name,
+            row=row,
+        )
+
+    results = run_benchmark(
+        adapter,
+        cfg,
+        case_start_callback=_on_case_start,
+        case_callback=_on_case_done,
+    )
     dt = time.perf_counter() - t0
 
     failed = [r for r in results.rows if r.get("status") == "failed"]
-    print(
-        f"[DONE]  {job['job_id']} | new_cases={len(results.rows)} | failed={len(failed)} | wall={dt:.1f}s",
-        flush=True,
+    _emit_event(
+        "job_done",
+        job_id=job["job_id"],
+        suite_name=suite_name,
+        scene_name=scene_name,
+        method_name=method_name,
+        new_cases=len(results.rows),
+        failed_cases=len(failed),
+        wall_seconds=round(dt, 2),
     )
     if failed:
         for f_row in failed[:5]:

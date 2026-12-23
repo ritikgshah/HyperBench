@@ -9,7 +9,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -412,6 +412,9 @@ def run_benchmark(
     logger: Optional[logging.Logger] = None,
     log_level: int = logging.INFO,
     log_file: Optional[Union[str, Path]] = None,
+    *,
+    case_start_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    case_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> BenchmarkResults:
     """Execute a HyperBench benchmark sweep."""
     if not isinstance(adapter, BaseAdapter):
@@ -474,14 +477,8 @@ def run_benchmark(
 
     for case in cases:
         if config.resume and case.case_id in completed_ids:
-            continue
-        if (
-            config.resume
-            and save_pred_dir is not None
-            and (save_pred_dir / f"{case.case_id}.npz").exists()
-            and case.case_id in completed_ids
-        ):
-            continue
+            if save_pred_dir is None or (save_pred_dir / f"{case.case_id}.npz").exists():
+                continue
 
         synthetic_case = None
         inputs = None
@@ -524,6 +521,20 @@ def run_benchmark(
             )
 
             scene_label = case.scene_name or Path(case.scene_path).stem
+            if case_start_callback is not None:
+                case_start_callback(
+                    {
+                        "case_id": case.case_id,
+                        "scene_name": scene_label,
+                        "method_name": adapter.name,
+                        "psf_name": case.psf_name,
+                        "psf_given_to_methods": case.psf_given_to_methods,
+                        "downsampling_ratio": case.downsample_ratio,
+                        "msi_band_count": case.msi_band_count,
+                        "spatial_snr": case.spatial_snr_db,
+                        "spectral_snr": case.spectral_snr_db,
+                    }
+                )
             inputs = ReconstructionInputs(
                 lr_hsi=synthetic_case.lr_hsi,
                 hr_msi=synthetic_case.hr_msi,
@@ -620,6 +631,8 @@ def run_benchmark(
                 runtime_seconds=runtime_seconds,
                 metrics=metric_values,
             )
+            if case_callback is not None:
+                case_callback(dict(row))
 
         except Exception as exc:
             runtime_seconds = time.perf_counter() - start_time
@@ -675,6 +688,8 @@ def run_benchmark(
                 runtime_seconds=runtime_seconds,
                 error=exc,
             )
+            if case_callback is not None:
+                case_callback(dict(row))
 
             if config.fail_fast:
                 logger.exception("Fail-fast enabled; aborting benchmark run.")
