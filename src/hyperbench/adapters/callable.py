@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Tuple
+import inspect
+from typing import Any, Callable
 
 import numpy as np
 
@@ -17,7 +18,12 @@ Array = np.ndarray
 
 
 class CallableAdapter(BaseAdapter):
-    """Wrap a plain Python callable as a HyperBench adapter."""
+    """Wrap a plain Python callable as a HyperBench adapter.
+
+    Supports both ``fn(lr_hsi, hr_msi, srf=..., psf=..., metadata=...)`` and
+    keyword-named ``fn(HR_MSI=..., LR_HSI=..., srf=..., psf=..., metadata=...)``
+    signatures automatically.
+    """
 
     def __init__(
         self,
@@ -35,16 +41,42 @@ class CallableAdapter(BaseAdapter):
         )
         self.fn = fn
 
-    def predict(self, inputs: ReconstructionInputs) -> Any:
-        prepared = self.prepare_inputs(inputs)
+    def _invoke(self, prepared: ReconstructionInputs) -> Any:
+        try:
+            sig = inspect.signature(self.fn)
+            param_names = list(sig.parameters.keys())
+        except (TypeError, ValueError):
+            param_names = []
 
-        result = self.fn(
+        if param_names[:2] == ["HR_MSI", "LR_HSI"]:
+            return self.fn(
+                HR_MSI=prepared.hr_msi,
+                LR_HSI=prepared.lr_hsi,
+                srf=prepared.srf,
+                psf=prepared.psf,
+                metadata=prepared.metadata,
+            )
+
+        if "lr_hsi" in param_names and "hr_msi" in param_names:
+            return self.fn(
+                lr_hsi=prepared.lr_hsi,
+                hr_msi=prepared.hr_msi,
+                srf=prepared.srf,
+                psf=prepared.psf,
+                metadata=prepared.metadata,
+            )
+
+        return self.fn(
             prepared.lr_hsi,
             prepared.hr_msi,
             srf=prepared.srf,
             psf=prepared.psf,
             metadata=prepared.metadata,
         )
+
+    def predict(self, inputs: ReconstructionInputs) -> Any:
+        prepared = self.prepare_inputs(inputs)
+        result = self._invoke(prepared)
 
         if isinstance(result, tuple):
             if len(result) != 2 or not isinstance(result[1], dict):

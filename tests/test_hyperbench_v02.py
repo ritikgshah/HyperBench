@@ -1,0 +1,384 @@
+# Author: Ritik Shah
+
+"""Comprehensive unit test suite for HyperBench v0.2 (designed to run on Colab CPU)."""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+import scipy.io as sio
+
+from hyperbench import (
+    AVAILABLE_PSFS,
+    BenchmarkConfig,
+    BenchmarkResults,
+    CallableAdapter,
+    DegradationSpec,
+    PipelineAdapter,
+    UnsupportedSRFError,
+    build_detector_box_kernel,
+    build_system_psf,
+    check_srf_wavelength_coverage,
+    compute_ergas,
+    compute_psnr,
+    compute_rmse,
+    compute_sam,
+    compute_ssim,
+    compute_uiqi,
+    crop_scene_to_multiple,
+    evaluate_metrics,
+    load_benchmark_config,
+    make_psf,
+    prepare_benchmark_cache,
+    resolve_scene_wavelengths,
+    run_benchmark,
+    score_saved_predictions,
+    spatial_degradation,
+)
+from hyperbench.degradations.srf import get_srf_band_specs
+
+
+# ---------------------------------------------------------------------------
+# 1. PSF Physics & Invariants (All 10 Named PSFs)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("psf_name", sorted(AVAILABLE_PSFS.keys()))
+def test_all_ten_psfs_are_non_negative_and_unit_sum(psf_name: str):
+    psf = make_psf(psf_name, sigma=3.4, kernel_radius=7)
+    assert psf.shape == (15, 15)
+    assert psf.dtype == np.float32
+    assert np.all(np.isfinite(psf))
+    assert float(psf.min()) >= 0.0, f"{psf_name} produced negative intensity values"
+    assert math.isclose(float(psf.sum()), 1.0, rel_tol=1e-5, abs_tol=1e-5)
+
+
+def test_airy_psf_uses_j1_diffraction_not_kv_volcano():
+    psf = make_psf("airy", sigma=3.4, kernel_radius=7)
+    center = psf[7, 7]
+    neighbor = psf[7, 8]
+    # True Airy disk peaks at r=0; v0.1 kv(1, z) bug had neighbor ~9.7x brighter than center
+    assert center > neighbor
+    assert center == float(psf.max())
+
+
+def test_gabor_psf_does_not_alias_to_plain_gaussian():
+    gabor = make_psf("gabor", sigma=3.4, kernel_radius=7)
+    gauss = make_psf("gaussian", sigma=3.4, kernel_radius=7)
+    # Gabor must be anisotropic / oscillatory rather than an axis-aligned Gaussian
+    assert not np.allclose(gabor, gabor.T) or not np.allclose(gabor, gauss, atol=1e-3)
+
+
+def test_lorentzian2_matches_true_squared_lorentzian():
+    psf = make_psf("lorentzian2", sigma=3.0, kernel_radius=4)
+    coords = np.arange(-4, 5, dtype=np.float64)
+    x, y = np.meshgrid(coords, coords)
+    r = np.sqrt(x**2 + y**2)
+    expected = 1.0 / ((1.0 + (r / 3.0) ** 2) ** 2)
+    expected = (expected / expected.sum()).astype(np.float32)
+    np.testing.assert_allclose(psf, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_hermite_psf_has_bright_center_and_nodal_oscillation():
+    psf = make_psf("hermite", sigma=2.5, kernel_radius=7)
+    center = float(psf[7, 7])
+    assert center > 0.0
+    # Along the x-axis from center outward, intensity dips into a nodal trough then rises
+    profile = psf[7, 7:]
+    assert profile[2] < profile[0]
+    assert float(profile[3:].max()) > float(profile[2])
+
+
+def test_kolmogorov_psf_is_radially_symmetric_and_peaked_at_center():
+    psf = make_psf("kolmogorov", sigma=2.5, kernel_radius=7)
+    np.testing.assert_allclose(psf, psf.T, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(psf, psf[::-1, :], rtol=1e-5, atol=1e-6)
+    assert float(psf[7, 7]) == float(psf.max())
+
+
+@pytest.mark.parametrize("ratio", [1, 3, 4, 8, 16])
+def test_detector_box_and_system_psf_symmetry(ratio: int):
+    box = build_detector_box_kernel(ratio)
+    assert box.shape[0] % 2 == 1 and box.shape[1] % 2 == 1
+    np.testing.assert_allclose(box, box[::-1, ::-1], rtol=1e-6, atol=1e-6)
+    assert math.isclose(float(box.sum()), 1.0, rel_tol=1e-5)
+
+    optics = make_psf("gaussian", sigma=2.0, kernel_radius=5)
+    sys_psf = build_system_psf(optics, ratio)
+    assert math.isclose(float(sys_psf.sum()), 1.0, rel_tol=1e-5)
+    assert float(sys_psf.min()) >= 0.0
+
+
+# ---------------------------------------------------------------------------
+# 2. Spatial Forward Model & Symmetric Padding
+# ---------------------------------------------------------------------------
+def test_spatial_degradation_preserves_constant_scene_without_border_darkening():
+    const_scene = np.full((64, 64, 8), 0.75, dtype=np.float32)
+    optics = make_psf("gaussian", sigma=3.4, kernel_radius=7)
+    lr = spatial_degradation(
+        const_scene,
+        optics,
+        downsample_ratio=4,
+        snr_db=float("inf"),
+        normalize=False,
+        downsample_mode="system",
+    )
+    assert lr.shape == (16, 16, 8)
+    # Zero-padding in v0.1 darkened edges by >30%; symmetric padding preserves 0.75 everywhere
+    np.testing.assert_allclose(lr, 0.75, rtol=1e-4, atol=1e-4)
+
+
+def test_crop_scene_to_multiple():
+    raw = np.ones((1280, 307, 10), dtype=np.float32)
+    cropped = crop_scene_to_multiple(raw, 32)
+    assert cropped.shape == (1280, 288, 10)
+
+
+# ---------------------------------------------------------------------------
+# 3. Physical Scene Wavelengths & 80% SRF Coverage Rule
+# ---------------------------------------------------------------------------
+def test_scene_wavelength_registry_and_srf_coverage_rules():
+    dc_wl = resolve_scene_wavelengths(191, scene_name="DC_data")
+    ksc_wl = resolve_scene_wavelengths(176, scene_name="KSC")
+    pavia_wl = resolve_scene_wavelengths(103, scene_name="PaviaU")
+    bots_wl = resolve_scene_wavelengths(145, scene_name="Botswana")
+
+    assert dc_wl is not None and dc_wl.shape == (191,)
+    assert ksc_wl is not None and ksc_wl.shape == (176,)
+    assert pavia_wl is not None and pavia_wl.shape == (103,)
+    assert bots_wl is not None and bots_wl.shape == (145,)
+
+    # DC Mall & KSC cover all four operational MSI sensors (c = 3, 4, 8, 16)
+    for c in (3, 4, 8, 16):
+        specs = get_srf_band_specs(c)
+        check_srf_wavelength_coverage(dc_wl, specs)
+        check_srf_wavelength_coverage(ksc_wl, specs)
+
+    # Pavia U (430-860 nm VNIR) covers c=3, 4 but rejects WV-2 (c=8) and WV-3 SWIR (c=16)
+    for c in (3, 4):
+        check_srf_wavelength_coverage(pavia_wl, get_srf_band_specs(c))
+    for c in (8, 16):
+        with pytest.raises(UnsupportedSRFError):
+            check_srf_wavelength_coverage(pavia_wl, get_srf_band_specs(c))
+
+    # Botswana (>= 447 nm) covers c=3, 4 but rejects WV-2/3 Coastal Blue (c=8, 16)
+    for c in (3, 4):
+        check_srf_wavelength_coverage(bots_wl, get_srf_band_specs(c))
+    for c in (8, 16):
+        with pytest.raises(UnsupportedSRFError):
+            check_srf_wavelength_coverage(bots_wl, get_srf_band_specs(c))
+
+
+# ---------------------------------------------------------------------------
+# 4. Vectorized Float Metrics Fixes
+# ---------------------------------------------------------------------------
+def test_float_metrics_exact_match_and_sub_uint8_sensitivity():
+    rng = np.random.default_rng(0)
+    ref = rng.uniform(0.1, 0.9, size=(32, 32, 12)).astype(np.float32)
+    # Include an all-zero background pixel to verify SAM zero-norm masking
+    ref[0, 0, :] = 0.0
+
+    assert compute_rmse(ref, ref) == 0.0
+    assert math.isinf(compute_psnr(ref, ref))
+    assert math.isclose(compute_ssim(ref, ref), 1.0, abs_tol=1e-6)
+    assert math.isclose(compute_uiqi(ref, ref), 1.0, abs_tol=1e-6)
+    assert compute_ergas(ref, ref, downsample_ratio=8) == 0.0
+    assert compute_sam(ref, ref) == 0.0
+
+    # Tiny perturbation smaller than 1/255 must still register finite PSNR (v0.1 uint8 truncated to inf!)
+    pred = (ref + 1e-4).astype(np.float32)
+    psnr_v2 = compute_psnr(ref, pred)
+    assert 79.0 < psnr_v2 < 81.0
+
+
+def test_ergas_scales_inversely_with_actual_downsample_ratio():
+    rng = np.random.default_rng(7)
+    ref = rng.uniform(0.2, 0.8, size=(32, 32, 10)).astype(np.float32)
+    pred = (ref + 0.02).astype(np.float32)
+
+    e4 = compute_ergas(ref, pred, downsample_ratio=4)
+    e8 = compute_ergas(ref, pred, downsample_ratio=8)
+    e16 = compute_ergas(ref, pred, downsample_ratio=16)
+
+    assert math.isclose(e8, 0.5 * e4, rel_tol=1e-6)
+    assert math.isclose(e16, 0.25 * e4, rel_tol=1e-6)
+
+    m8 = evaluate_metrics(ref, pred, downsample_ratio=8)
+    assert math.isclose(m8["ERGAS"], e8, rel_tol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 5. Adapter Shape Policies ('pad' and 'crop'), CSV Writer, JSON Config & Split Runner
+# ---------------------------------------------------------------------------
+def _dummy_upsample_fn(lr_hsi: np.ndarray, hr_msi: np.ndarray, **_kwargs) -> np.ndarray:
+    """Simple nearest-neighbor upsampler returning (H_hr, W_hr, C_hsi)."""
+    hr_h, hr_w, _ = hr_msi.shape
+    lr_h, lr_w, c_hsi = lr_hsi.shape
+    yy = np.clip((np.arange(hr_h) * lr_h) // hr_h, 0, lr_h - 1)
+    xx = np.clip((np.arange(hr_w) * lr_w) // hr_w, 0, lr_w - 1)
+    return lr_hsi[yy[:, None], xx[None, :], :].astype(np.float32)
+
+
+def test_shape_policy_pad_and_crop_succeed_end_to_end(tmp_path: Path):
+    # Odd shape (36, 30, 12) with r=4 -> LR is (9, 7, 12) under crop_scene_multiple=1,
+    # while adapter requires hr_multiple=16, lr_multiple=4!
+    rng = np.random.default_rng(123)
+    cube = rng.uniform(0.1, 0.9, size=(36, 36, 12)).astype(np.float32)
+    mat_path = tmp_path / "toy_scene.mat"
+    sio.savemat(mat_path, {"cube": cube})
+
+    for policy in ("pad", "crop"):
+        csv_out = tmp_path / f"res_{policy}.csv"
+        cfg = BenchmarkConfig(
+            scene_path=mat_path,
+            scene_key="cube",
+            psf_names=["gaussian"],
+            degradation_specs=[DegradationSpec(downsample_ratio=4, msi_band_count=4, spatial_snr_db=35.0)],
+            crop_scene_multiple=1,
+            output_csv_path=csv_out,
+            overwrite_csv_on_start=True,
+            fail_fast=True,
+        )
+        adapter = CallableAdapter(
+            fn=_dummy_upsample_fn,
+            name=f"test_{policy}",
+            shape_policy=policy,
+            hr_multiple=16,
+            lr_multiple=4,
+        )
+        res = run_benchmark(adapter, cfg)
+        assert len(res.rows) == 1
+        assert res.rows[0]["status"] == "success"
+        assert np.isfinite(res.rows[0]["PSNR"])
+        if policy == "crop":
+            assert res.rows[0]["gt_shape"] == (32, 32, 12)
+        else:
+            assert res.rows[0]["gt_shape"] == (36, 36, 12)
+
+
+def test_csv_writer_aligns_columns_across_failed_and_succeeded_rows(tmp_path: Path):
+    csv_path = tmp_path / "mixed.csv"
+    res = BenchmarkResults()
+
+    # Row 1 fails (no RMSE/PSNR/flops keys)
+    res.append_row_to_csv(
+        csv_path,
+        {
+            "case_id": "case_00000",
+            "scene_name": "DC",
+            "method_name": "Demo",
+            "status": "failed",
+            "error": "RuntimeError: boom",
+            "runtime_seconds": 0.12,
+        },
+    )
+    # Row 2 succeeds (brings metric and complexity columns)
+    res.append_row_to_csv(
+        csv_path,
+        {
+            "case_id": "case_00001",
+            "scene_name": "DC",
+            "method_name": "Demo",
+            "flops": 12345,
+            "RMSE": 0.015,
+            "PSNR": 36.4,
+            "SAM": 2.1,
+            "status": "success",
+            "error": "",
+            "runtime_seconds": 1.45,
+        },
+    )
+
+    with csv_path.open("r", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    assert len(rows) == 2
+    assert rows[0]["case_id"] == "case_00000"
+    assert rows[0]["status"] == "failed"
+    assert rows[0]["PSNR"] == ""
+    assert rows[1]["case_id"] == "case_00001"
+    assert rows[1]["status"] == "success"
+    assert float(rows[1]["PSNR"]) == pytest.approx(36.4)
+
+
+def test_json_sweep_config_coerces_string_ratio_keys(tmp_path: Path):
+    mat_path = tmp_path / "toy.mat"
+    sio.savemat(mat_path, {"cube": np.ones((64, 64, 12), dtype=np.float32)})
+
+    json_cfg = {
+        "scene_path": str(mat_path),
+        "scene_key": "cube",
+        "psf_names": ["gaussian", "airy"],
+        "msi_band_counts": [3, 4],
+        "downsample_ratio_to_spatial_snr_db": {"4": 35.0, "8": 30.0},
+        "spectral_snr_dbs": [40.0],
+    }
+    cfg_file = tmp_path / "sweep.json"
+    cfg_file.write_text(json.dumps(json_cfg), encoding="utf-8")
+
+    loaded = load_benchmark_config(cfg_file)
+    assert loaded.downsample_ratio_to_spatial_snr_db == {4: 35.0, 8: 30.0}
+
+
+def test_cloud_cpu_prepare_gpu_reconstruct_cpu_score_split(tmp_path: Path):
+    rng = np.random.default_rng(99)
+    cube = rng.uniform(0.1, 0.9, size=(64, 64, 16)).astype(np.float32)
+    mat_path = tmp_path / "scene.mat"
+    sio.savemat(mat_path, {"cube": cube})
+
+    cache_dir = tmp_path / "cache"
+    pred_dir = tmp_path / "preds"
+    timing_csv = tmp_path / "timing.csv"
+    scored_csv = tmp_path / "scored.csv"
+
+    base_cfg = BenchmarkConfig(
+        scene_path=mat_path,
+        scene_key="cube",
+        psf_names=["gaussian", "delta"],
+        degradation_specs=[
+            DegradationSpec(downsample_ratio=4, msi_band_count=4, spatial_snr_db=35.0),
+            DegradationSpec(downsample_ratio=8, msi_band_count=4, spatial_snr_db=30.0),
+        ],
+        cache_dir=cache_dir,
+        save_predictions_dir=pred_dir,
+        compute_metrics=False,
+        output_csv_path=timing_csv,
+        overwrite_csv_on_start=True,
+        fail_fast=True,
+    )
+
+    # Stage 1: CPU cache preparation
+    prepare_benchmark_cache(base_cfg, cache_dir=cache_dir)
+    assert (cache_dir / "gt_hsi.npz").exists()
+    assert (cache_dir / "manifest.json").exists()
+
+    # Stage 2: Reconstruction only (compute_metrics=False)
+    class DummyPipeline:
+        def run_pipeline(self, HR_MSI, LR_HSI, srf, psf=None, metadata=None):
+            pred = _dummy_upsample_fn(LR_HSI, HR_MSI)
+            return pred, {"training_time_sec": 0.01, "inference_time_sec": 0.002, "flops": 1000}
+
+    adapter = PipelineAdapter(
+        pipeline=DummyPipeline(),
+        name="Dummy",
+        add_batch_dim=False,
+    )
+    gpu_res = run_benchmark(adapter, base_cfg)
+    assert len(gpu_res.rows) == 4
+    assert "PSNR" not in gpu_res.rows[0]
+
+    # Stage 3: Offline CPU metric scoring (including v1 legacy bridge columns)
+    scored = score_saved_predictions(
+        base_cfg,
+        predictions_dir=pred_dir,
+        output_csv_path=scored_csv,
+        timing_csv_path=timing_csv,
+        include_legacy_v1_metrics=True,
+    )
+    assert len(scored.rows) == 4
+    assert np.isfinite(scored.rows[0]["PSNR"])
+    assert np.isfinite(scored.rows[0]["V1_PSNR"])
+    assert float(scored.rows[0]["training_time_sec"]) == pytest.approx(0.01)

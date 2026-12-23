@@ -1,6 +1,6 @@
 # Author: Ritik Shah
 
-"""HyperBench: synthetic benchmarking for hyperspectral super-resolution."""
+"""HyperBench: standardized synthetic benchmarking for hyperspectral super-resolution."""
 
 from .__about__ import __version__
 
@@ -19,14 +19,23 @@ from .benchmark import (
     DegradationSpec,
     SyntheticCase,
     generate_cases,
+    load_completed_case_ids,
+    prepare_benchmark_cache,
     run_benchmark,
+    score_saved_predictions,
 )
 from .config import benchmark_config_from_dict, load_benchmark_config
 from .degradations import (
+    ALL_SRF_BAND_COUNTS,
     AVAILABLE_PSFS,
     SUPPORTED_SRF_BAND_COUNTS,
+    build_detector_box_kernel,
+    build_system_psf,
+    check_srf_wavelength_coverage,
+    crop_scene_to_multiple,
     make_psf,
     normalize_image,
+    resolve_scene_wavelengths,
     spatial_degradation,
     spectral_degradation,
 )
@@ -111,14 +120,23 @@ __all__ = [
     "BenchmarkCase",
     "SyntheticCase",
     "BenchmarkResults",
+    "load_completed_case_ids",
     "generate_cases",
+    "prepare_benchmark_cache",
     "run_benchmark",
+    "score_saved_predictions",
     "benchmark_config_from_dict",
     "load_benchmark_config",
     "load_hsi",
     "AVAILABLE_PSFS",
     "SUPPORTED_SRF_BAND_COUNTS",
+    "ALL_SRF_BAND_COUNTS",
     "make_psf",
+    "build_detector_box_kernel",
+    "build_system_psf",
+    "resolve_scene_wavelengths",
+    "check_srf_wavelength_coverage",
+    "crop_scene_to_multiple",
     "normalize_image",
     "spatial_degradation",
     "spectral_degradation",

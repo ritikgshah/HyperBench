@@ -8,20 +8,30 @@ import argparse
 import importlib.util
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
+from hyperbench.__about__ import __version__
 from hyperbench.adapters import PipelineAdapter
+from hyperbench.benchmark import (
+    prepare_benchmark_cache,
+    run_benchmark,
+    score_saved_predictions,
+)
 from hyperbench.config import load_benchmark_config
 from hyperbench.exceptions import ConfigurationError, HyperBenchError
 from hyperbench.utils import print_framework_device_summary
-from hyperbench.benchmark import run_benchmark
 
 
 def _load_module_from_path(module_path: Path):
+    module_path = module_path.resolve()
     if not module_path.exists():
         raise ConfigurationError(
             "Pipeline module file does not exist: '{}'".format(module_path)
         )
+
+    parent_str = str(module_path.parent)
+    if parent_str not in sys.path:
+        sys.path.insert(0, parent_str)
 
     spec = importlib.util.spec_from_file_location(
         "hyperbench_user_pipeline_module",
@@ -152,14 +162,48 @@ def _add_run_parser(subparsers):
     return run_parser
 
 
+def _add_prepare_parser(subparsers):
+    prep = subparsers.add_parser(
+        "prepare",
+        help="Pre-generate degraded inputs cache on CPU (0 GPU usage).",
+    )
+    prep.add_argument("--config", required=True, help="Path to benchmark config file.")
+    prep.add_argument("--cache-dir", default=None, help="Target cache directory.")
+    return prep
+
+
+def _add_score_parser(subparsers):
+    sc = subparsers.add_parser(
+        "score",
+        help="Compute metrics on CPU from saved .npz predictions (0 GPU usage).",
+    )
+    sc.add_argument("--config", required=True, help="Path to benchmark config file.")
+    sc.add_argument("--predictions-dir", required=True, help="Directory of saved case_*.npz predictions.")
+    sc.add_argument("--output-csv", required=True, help="Output scored CSV path.")
+    sc.add_argument("--timing-csv", default=None, help="Optional GPU timing CSV to merge.")
+    sc.add_argument(
+        "--include-legacy-v1-metrics",
+        action="store_true",
+        help="Also compute V1_PSNR, V1_SSIM, V1_ERGAS, V1_SAM columns.",
+    )
+    return sc
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="hyperbench",
         description="HyperBench command-line interface.",
     )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"hyperbench {__version__}",
+    )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
     _add_run_parser(subparsers)
+    _add_prepare_parser(subparsers)
+    _add_score_parser(subparsers)
 
     return parser
 
@@ -183,7 +227,7 @@ def _run_command(args) -> int:
     print("  failed:", failure_count)
     print("  csv:", Path(config.output_csv_path).resolve())
 
-    return 0
+    return 1 if failure_count > 0 else 0
 
 
 def main(argv=None) -> int:
@@ -193,6 +237,22 @@ def main(argv=None) -> int:
     try:
         if args.command == "run":
             return _run_command(args)
+        if args.command == "prepare":
+            config = load_benchmark_config(args.config)
+            out_dir = prepare_benchmark_cache(config, cache_dir=args.cache_dir)
+            print(f"Prepared degraded input cache at: {out_dir.resolve()}")
+            return 0
+        if args.command == "score":
+            config = load_benchmark_config(args.config)
+            res = score_saved_predictions(
+                config,
+                predictions_dir=args.predictions_dir,
+                output_csv_path=args.output_csv,
+                timing_csv_path=args.timing_csv,
+                include_legacy_v1_metrics=args.include_legacy_v1_metrics,
+            )
+            print(f"Scored {len(res)} saved predictions -> {Path(args.output_csv).resolve()}")
+            return 0
 
         parser.print_help()
         return 1

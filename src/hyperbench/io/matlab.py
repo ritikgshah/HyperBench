@@ -1,6 +1,6 @@
 # Author: Ritik Shah
 
-"""MATLAB file loading utilities for HyperBench."""
+"""MATLAB file loading utilities for HyperBench (supporting v5 and HDF5 v7.3)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import scipy.io as sio
 
 Array = np.ndarray
 
-_MATLAB_METADATA_KEYS = {"__header__", "__version__", "__globals__"}
+_MATLAB_METADATA_KEYS = {"__header__", "__version__", "__globals__", "#refs#", "#subsystem#"}
 
 
 def _is_valid_hsi_candidate(value: object) -> bool:
@@ -27,10 +27,44 @@ def _is_valid_hsi_candidate(value: object) -> bool:
     return True
 
 
+def _load_h5_mat_dict(path: Path) -> dict[str, np.ndarray]:
+    """Load top-level numeric datasets from an HDF5 MATLAB v7.3 file."""
+    try:
+        import h5py
+    except ImportError as exc:
+        raise ImportError(
+            f"'{path}' is a MATLAB v7.3 (HDF5) file, which requires 'h5py'. "
+            "Install it with: pip install h5py"
+        ) from exc
+
+    out: dict[str, np.ndarray] = {}
+    with h5py.File(path, "r") as f:
+        for key in f.keys():
+            if key in _MATLAB_METADATA_KEYS:
+                continue
+            item = f[key]
+            if isinstance(item, h5py.Dataset):
+                arr = np.asarray(item)
+                # MATLAB v7.3 stores arrays transposed in C order relative to column-major MATLAB
+                if arr.ndim == 3:
+                    arr = np.transpose(arr, (2, 1, 0))
+                elif arr.ndim == 2:
+                    arr = np.transpose(arr, (1, 0))
+                out[key] = arr
+    return out
+
+
+def _read_mat_mapping(path: Path) -> dict[str, object]:
+    try:
+        return sio.loadmat(path)
+    except NotImplementedError:
+        return _load_h5_mat_dict(path)
+
+
 def infer_mat_hsi_key(path: str | Path) -> str:
     """Infer the most likely HSI variable in a MATLAB file."""
     path = Path(path)
-    mat = sio.loadmat(path)
+    mat = _read_mat_mapping(path)
 
     candidates = []
     visible_keys = []
@@ -60,23 +94,12 @@ def infer_mat_hsi_key(path: str | Path) -> str:
 
 
 def load_mat_hsi(path: str | Path, *, key: str | None = None) -> Array:
-    """Load an HSI cube from a MATLAB `.mat` file.
-
-    Parameters
-    ----------
-    path : str or Path
-        MATLAB file path.
-    key : str, optional
-        Variable name containing the HSI cube.
-
-    Returns
-    -------
-    np.ndarray
-        Float32 hyperspectral cube.
-    """
+    """Load an HSI cube from a MATLAB `.mat` file (v5 or v7.3)."""
     path = Path(path)
-    mat = sio.loadmat(path)
+    if not path.exists():
+        raise FileNotFoundError(f"MATLAB file does not exist: '{path}'")
 
+    mat = _read_mat_mapping(path)
     selected_key = infer_mat_hsi_key(path) if key is None else key
 
     if selected_key not in mat:

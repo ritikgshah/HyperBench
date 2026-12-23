@@ -1,58 +1,37 @@
 """
-SpectraMorph + HyperBench integration example.
+SpectraMorph + HyperBench v0.2 integration pipeline.
 
-This file adapts the original SpectraMorph implementation to HyperBench's
-`run_pipeline(...)` interface.
-
-Key integration ideas
----------------------
-1. HyperBench provides the degraded inputs:
-   - HR_MSI with shape (H, W, c)
-   - LR_HSI with shape (H/r, W/r, C)
-   - srf    with shape (c, C)
-
-2. This file is responsible only for model-side logic:
-   - preparing TensorFlow tensors
-   - training the SpectraMorph MLP
-   - running inference
-   - returning the predicted HR HSI
-
-3. HyperBench remains responsible for benchmark orchestration:
-   - generating degradations
-   - looping over experiment cases
-   - computing reconstruction metrics (RMSE, PSNR, SSIM, SAM, ...)
-   - writing benchmark rows to CSV
-
-4. SpectraMorph already performs some tasks internally, so HyperBench does not
-   need to repeat them here:
-   - NumPy -> TensorFlow conversion
-   - TensorFlow -> NumPy conversion
-   - output clipping to [0, 1]
-
-5. This integration returns:
-   - prediction
-   - stats dictionary
-
-   HyperBench can then add the returned stats to its CSV output.
-
-Notes
------
-- This file keeps the overall author-side logic intact.
-- The main behavioral change is that model statistics are RETURNED instead of
-  only being printed.
-- HyperBench will compute image-quality metrics itself from the returned
-  prediction, so those metrics should not be computed here.
+Preserves the exact published SpectraMorph (IEEE ICASSP 2026) algorithm and
+per-scene endmember counts ``K`` ({DC Mall: 7, KSC: 13, Pavia U: 9, Pavia C: 9,
+Botswana: 14}) while fixing the v0.1 integration bugs:
+1. Fixes ``NameError: downsample_image`` when ``spec_prior=True`` (and safely
+   guards small spatial dimensions).
+2. Fixes horizontal spatial drift in Coarse Spectral Prior (CSP) coordinate
+   mapping by computing independent vertical and horizontal scale ratios.
+3. Fixes ``UnboundLocalError`` when ``inference_batch_size`` is set, wraps the
+   TF v1 FLOPs profiler in ``try/except/finally``, synchronizes GPU timers,
+   compiles the training step with ``@tf.function``, and reports true peak GPU
+   memory (``gpu_peak_memory_mb``).
 """
 
-################################
-# Hyperbench imports
+from __future__ import annotations
 
+import io as iot
+import math
 from pathlib import Path
-import csv
 import sys
+import time
 
-import cv2
+import matplotlib.pyplot as plt
 import numpy as np
+from sklearn.decomposition import NMF
+import tensorflow as tf
+from tensorflow.keras.layers import Dense
+from tensorflow.keras.models import Model
+from tensorflow.python.framework.convert_to_constants import (
+    convert_variables_to_constants_v2,
+)
+from tqdm import tqdm
 
 from hyperbench import (
     BenchmarkConfig,
@@ -65,409 +44,239 @@ from hyperbench import (
     run_benchmark,
 )
 
-################################
 
-################################
-# SpectraMorph imports
+def _enable_tf_memory_growth() -> None:
+    try:
+        for gpu in tf.config.list_physical_devices("GPU"):
+            tf.config.experimental.set_memory_growth(gpu, True)
+    except Exception:
+        pass
 
-import scipy.io as sio
-import numpy as np
-from tqdm import tqdm
-import os
-import math
-import time
-import io as iot
-import sys
-import matplotlib.pyplot as plt
-from sklearn.decomposition import NMF
-import tensorflow as tf
-from tensorflow.keras.layers import Dense, ReLU, LeakyReLU
-from tensorflow.keras.models import Model
-from tensorflow.python.framework.convert_to_constants import convert_variables_to_constants_v2
-################################
 
-################################
-# SpectraMorph implementation code from author's github (replaces the demo method we had before)
+_enable_tf_memory_growth()
+
+
+SCENE_PAPER_ENDMEMBERS = {
+    "dc_mall": 7,
+    "ksc": 13,
+    "pavia_university": 9,
+    "pavia_center": 9,
+    "botswana": 14,
+    "houston": 20,
+}
+
+_BANDS_TO_SCENE = {
+    191: "dc_mall",
+    176: "ksc",
+    103: "pavia_university",
+    102: "pavia_center",
+    145: "botswana",
+    48: "houston",
+}
+
+
+def resolve_paper_endmembers(
+    num_endmembers: int | str | None,
+    metadata: dict | None,
+    num_hsi_bands: int,
+) -> int:
+    """Resolve the ICASSP repo's per-scene endmember count ``K`` when ``'paper_auto'``."""
+    if isinstance(num_endmembers, int) and num_endmembers > 0:
+        return int(num_endmembers)
+
+    scene_raw = str((metadata or {}).get("scene_name", "")).strip().lower()
+    norm = scene_raw.replace("-", "_").replace(" ", "_")
+    alias = {
+        "dc": "dc_mall",
+        "dc_data": "dc_mall",
+        "washington_dc_mall": "dc_mall",
+        "ksc": "ksc",
+        "kennedy_space_center": "ksc",
+        "paviau": "pavia_university",
+        "pavia_u": "pavia_university",
+        "pavia_university": "pavia_university",
+        "pavia": "pavia_center",
+        "paviac": "pavia_center",
+        "pavia_c": "pavia_center",
+        "pavia_center": "pavia_center",
+        "pavia_centre": "pavia_center",
+        "botswana": "botswana",
+        "uh": "houston",
+        "houston": "houston",
+    }.get(norm)
+
+    if alias in SCENE_PAPER_ENDMEMBERS:
+        return SCENE_PAPER_ENDMEMBERS[alias]
+
+    by_bands = _BANDS_TO_SCENE.get(int(num_hsi_bands))
+    if by_bands in SCENE_PAPER_ENDMEMBERS:
+        return SCENE_PAPER_ENDMEMBERS[by_bands]
+
+    return 7
+
 
 def numpy_to_tf(np_array):
-    """Convert a NumPy array to a TensorFlow tensor."""
     return tf.constant(np_array, dtype=tf.float32)
 
 
 def tf_to_numpy(tf_tensor):
-    """Convert a TensorFlow tensor to a NumPy array."""
     return tf_tensor.numpy()
 
 
 def apply_srf_tf(hsi, srf):
-    """
-    Apply an SRF to an HSI in TensorFlow.
+    srf_t = tf.transpose(srf)
+    return tf.tensordot(hsi, srf_t, axes=[[-1], [0]])
 
-    Parameters
-    ----------
-    hsi : tf.Tensor
-        Hyperspectral image of shape (h, w, C)
-    srf : tf.Tensor
-        Spectral response function of shape (c, C)
 
-    Returns
-    -------
-    tf.Tensor
-        Low-resolution MSI of shape (h, w, c)
-    """
-    srf_t = tf.transpose(srf)  # (C, c)
-    msi = tf.tensordot(hsi, srf_t, axes=[[-1], [0]])
-    return msi
+def downsample_prior_box(image: np.ndarray, factor: int) -> np.ndarray:
+    """Area/box-average ``image`` by ``factor``, clamping output dimensions to >= 1."""
+    arr = np.asarray(image, dtype=np.float32)
+    h, w, c = arr.shape
+    out_h = max(1, h // factor)
+    out_w = max(1, w // factor)
 
-def plot_abundance_maps(abundance_maps, num_endmembers, return_format="png"):
-    """
-    Plots abundance maps in a grid and returns the resulting figure as image bytes.
-
-    Parameters
-    ----------
-    abundance_maps : tf.Tensor or np.ndarray
-        A 3D tensor/array of shape (height, width, num_endmembers) containing the abundance
-        values for each endmember (component) at every spatial location.
-
-    num_endmembers : int
-        The number of endmembers (abundance maps) to visualize. This should match the
-        last dimension of `abundance_maps`.
-
-    return_format : str, optional
-        The format of the image to return ('png' or 'jpg'). Default is 'png'.
-
-    Returns
-    -------
-    image_bytes : bytes
-        The rendered figure as image bytes (PNG or JPEG).
-        These bytes can later be written to a file, e.g.:
-            with open("abundance_maps.png", "wb") as f:
-                f.write(image_bytes)
-    """
-
-    cols = 5
-    rows = math.ceil(num_endmembers / cols)
-    fig, axes = plt.subplots(rows, cols, figsize=(4*cols, 4*rows))
-    axes = axes.flatten()
-
-    # Compute color scale limits
-    vmin = tf.reduce_min(abundance_maps).numpy()
-    vmax = tf.reduce_max(abundance_maps).numpy()
-
-    # Plot each abundance map
-    for i in range(num_endmembers):
-        im = axes[i].imshow(abundance_maps[:, :, i], cmap='viridis', vmin=vmin, vmax=vmax)
-        axes[i].set_title(f'Abundance Map {i+1}')
-        axes[i].axis('off')
-
-    # Hide unused subplots
-    for j in range(num_endmembers, len(axes)):
-        axes[j].axis('off')
-
-    # Shared colorbar
-    fig.subplots_adjust(right=0.88)
-    cbar_ax = fig.add_axes([0.90, 0.15, 0.02, 0.7])
-    fig.colorbar(im, cax=cbar_ax, label='Abundance')
-
-    plt.tight_layout(rect=[0, 0, 0.88, 1])
-
-    # Save to in-memory buffer
-    buf = iot.BytesIO()
-    fig.savefig(buf, format=return_format, bbox_inches='tight')
-    plt.close(fig)
-    buf.seek(0)
-    image_bytes = buf.getvalue()
-    buf.close()
-
-    return image_bytes
-
-def plot_endmember_signatures(endmember_signatures,
-                              components=None,
-                              normalize=False,
-                              title=None,
-                              figsize=(11, 6),
-                              legend_loc="upper left",
-                              return_format="png"):
-    """
-    Plots spectral signatures for each endmember and returns the resulting figure as image bytes.
-
-    Parameters
-    ----------
-    endmember_signatures : np.ndarray or tf.Tensor
-        Shape (K, C), where K = number of endmembers and C = number of spectral bands/components.
-
-    components : array-like or None, optional
-        X-axis values (length C). If None, uses 1..C and labels the axis as 'Components'.
-
-    normalize : bool, optional
-        If True, min-max normalizes each signature independently to [0, 1] before plotting.
-
-    title : str or None, optional
-        Optional plot title for the figure.
-
-    figsize : tuple, optional
-        Size of the figure (width, height). Default is (11, 6).
-
-    legend_loc : str, optional
-        Location of the legend (e.g., 'upper left', 'lower right').
-
-    return_format : str, optional
-        The format of the returned image ('png' or 'jpg'). Default is 'png'.
-
-    Returns
-    -------
-    image_bytes : bytes
-        The rendered plot as image bytes (PNG or JPEG). These can later be saved using:
-            with open("endmember_signatures.png", "wb") as f:
-                f.write(image_bytes)
-    """
-    # --- Convert TensorFlow tensor to NumPy if necessary ---
     try:
-        E = endmember_signatures.numpy()
-    except AttributeError:
-        E = np.asarray(endmember_signatures)
+        import cv2
 
-    if E.ndim != 2:
-        raise ValueError(f"`endmember_signatures` must be 2D (K, C), got {E.shape}.")
+        resized = [
+            cv2.resize(arr[:, :, b], (out_w, out_h), interpolation=cv2.INTER_AREA)
+            for b in range(c)
+        ]
+        return np.stack(resized, axis=-1).astype(np.float32)
+    except ImportError:
+        # Pure NumPy block-average fallback
+        ys = np.linspace(0, h, out_h + 1, dtype=int)
+        xs = np.linspace(0, w, out_w + 1, dtype=int)
+        out = np.empty((out_h, out_w, c), dtype=np.float32)
+        for i in range(out_h):
+            for j in range(out_w):
+                out[i, j] = arr[ys[i] : max(ys[i] + 1, ys[i + 1]), xs[j] : max(xs[j] + 1, xs[j + 1])].mean(
+                    axis=(0, 1)
+                )
+        return out
 
-    K, C = E.shape
 
-    # --- X-axis setup ---
-    if components is None:
-        x = np.arange(1, C + 1)
-        x_label = "Components"
-    else:
-        x = np.asarray(components)
-        if x.size != C:
-            raise ValueError(f"`components` length ({x.size}) must equal C ({C}).")
-        x_label = "Components"
+def upsample_nearest_prior_tf(source_hsi: tf.Tensor, target_h: int, target_w: int) -> tf.Tensor:
+    """Nearest-neighbor gather of ``source_hsi`` onto ``(target_h, target_w)`` with independent axes."""
+    src_shape = tf.shape(source_hsi)
+    src_h = src_shape[0]
+    src_w = src_shape[1]
 
-    # --- Optional normalization ---
-    if normalize:
-        e_min = E.min(axis=1, keepdims=True)
-        e_max = E.max(axis=1, keepdims=True)
-        E = (E - e_min) / np.maximum(e_max - e_min, 1e-12)
+    yy, xx = tf.meshgrid(tf.range(target_h), tf.range(target_w), indexing="ij")
+    a = tf.clip_by_value(tf.math.floordiv(yy * src_h, target_h), 0, src_h - 1)
+    b = tf.clip_by_value(tf.math.floordiv(xx * src_w, target_w), 0, src_w - 1)
+    coords = tf.stack([a, b], axis=-1)
+    return tf.gather_nd(source_hsi, coords)
 
-    # --- Plot setup ---
-    fig, ax = plt.subplots(figsize=figsize)
-    for k in range(K):
-        ax.plot(x, E[k], linewidth=2, label=f"Endmember {k+1}")
 
-    ax.set_xlabel(x_label)
-    ax.set_ylabel("Intensity")
-    if title:
-        ax.set_title(title)
-    ax.grid(True, alpha=0.3)
-
-    # Legend formatting
-    leg = ax.legend(loc=legend_loc, frameon=True, fancybox=False, framealpha=1.0)
-    leg.get_frame().set_edgecolor("gray")
-
-    plt.tight_layout()
-
-    # --- Save to in-memory buffer (no GUI required) ---
-    buf = iot.BytesIO()
-    fig.savefig(buf, format=return_format, bbox_inches='tight')
-    plt.close(fig)
-    buf.seek(0)
-    image_bytes = buf.getvalue()
-    buf.close()
-
-    return image_bytes
-        
-def perform_endmember_extraction(hsi, num_endmembers):
-    """
-    Performs endmember extraction using Non-negative Matrix Factorization (NMF).
-
-    Parameters
-    ----------
-    hsi : np.ndarray
-        Hyperspectral image cube with shape (H, W, C), where:
-            H = image height,
-            W = image width,
-            C = number of spectral bands.
-
-    num_endmembers : int
-        The number of endmembers (distinct material signatures) to extract.
-
-    Returns
-    -------
-    endmember_signatures : np.ndarray
-        Array of shape (num_endmembers, C), where each row is an estimated
-        endmember spectral signature.
-
-    Notes
-    -----
-    - The function uses NMF to decompose the hyperspectral data into an abundance
-      matrix (non-negative linear mixture coefficients) and a matrix of
-      endmember signatures.
-    - The NMF model is initialized using the 'nndsvda' strategy for stable results.
-    - The abundance maps themselves are not returned here — only the spectral
-      signatures of the endmembers.
-    """
-
-    # Clip hyperspectral values to ensure they are within [0, 1]
-    # This helps stabilize NMF optimization, which assumes non-negative inputs.
-    hsi = np.clip(hsi, 0.0, 1.0)
-
-    # Unpack hyperspectral image dimensions
-    H, W, c = hsi.shape
-
-    # Reshape the 3D hyperspectral cube (H, W, C) into a 2D matrix (N, C),
-    # where each row represents one pixel's spectral vector.
-    V = hsi.reshape(-1, c)
-
-    # Initialize NMF model:
-    # - n_components = num_endmembers defines the number of spectral signatures to extract.
-    # - init='nndsvda' provides a good non-negative initialization.
-    # - max_iter controls convergence limit.
-    # - random_state ensures reproducibility.
-    model = NMF(n_components=num_endmembers, init='nndsvda', max_iter=5000, random_state=42)
-
-    # Fit NMF to the hyperspectral data (V) to obtain:
-    # - W (abundance matrix): pixel-level mixture coefficients
-    # - H (components_): spectral signatures (endmembers)
-    _ = model.fit_transform(V)
-
-    # Extract endmember spectral signatures (shape: num_endmembers × C)
-    endmember_signatures = model.components_
-
-    # Return only the endmember spectra; abundances can be computed separately
-    return endmember_signatures
+def perform_endmember_extraction(hsi: np.ndarray, num_endmembers: int) -> np.ndarray:
+    """Extract ``(K, C)`` endmember spectral signatures via NMF (``init='nndsvda'``)."""
+    clipped = np.clip(np.asarray(hsi, dtype=np.float32), 0.0, 1.0)
+    _, _, c = clipped.shape
+    V = clipped.reshape(-1, c)
+    nmf = NMF(n_components=int(num_endmembers), init="nndsvda", max_iter=5000, random_state=42)
+    _ = nmf.fit_transform(V)
+    return nmf.components_.astype(np.float32)
 
 
 def prepare_inputs(hr_msi, lr_hsi, srf, num_endmembers, spec_prior=False, prior_downsample=4):
-    """
-    Prepares the data for training.
-
-    Parameters:
-        hr_msi (np.ndarray): The high spatial resolution multispectral image of shape (H,W,c)
-        lr_hsi (np.ndarray): The low spatial resolution hyperspectral image of shape (h,w,C)
-        srf (np.ndarray): The spectral response function of the MSI sensor (can be approximated gaussians) of shape (msi_bands, hsi_bands)
-        spec_prior (boolean): A flag indicating whether the coarse spectral prior should be used
-        prior_downsample (int): The downsampling factor to build the coarse spectral prior (only used if spec_prior=True)
-
-    Returns:
-        hr_msi (tf.Tensor): The high spatial resolution multispectral image of shape (H,W,c)
-        lr_hsi (tf.Tensor): The low spatial resolution hyperspectral image of shape (h,w,C)
-        lr_msi (tf.Tensor): The low spatial resolution multispectral image of shape (h,w,c)
-        downsampled_lr_hsi (tf.Tensor): The downsampled low spatial resolution coarse spectral prior of shape (h/prior_downsample, w/prior_downsample, C)
-        abundance_maps (tf.Tensor): The abundance maps obtained from lr_hsi through NMF based endmember extraction of shape (h,w,num_endmembers)
-        endmember_signatures (tf.Tensor): The endmember signatures obtained from lr_hsi through NMF based endmember extraction of shape (num_endmembers, C)
-    """
-
     if spec_prior:
-        downsampled_lr_hsi = downsample_image(lr_hsi, prior_downsample)
-        downsampled_lr_hsi = numpy_to_tf(downsampled_lr_hsi)
+        downsampled_lr_hsi = numpy_to_tf(downsample_prior_box(lr_hsi, prior_downsample))
     else:
         downsampled_lr_hsi = None
 
-    # Obtaining the abundance maps and endmember signatures
     endmember_signatures = perform_endmember_extraction(lr_hsi, num_endmembers)
 
-    # Generating LR MSI input and converting to tensorflow tensors    
-    hr_msi = numpy_to_tf(hr_msi)
-    lr_hsi = numpy_to_tf(lr_hsi)
-    srf = numpy_to_tf(srf)
-    lr_msi = apply_srf_tf(lr_hsi, srf)
-    endmember_signatures = numpy_to_tf(endmember_signatures)
+    hr_msi_tf = numpy_to_tf(hr_msi)
+    lr_hsi_tf = numpy_to_tf(lr_hsi)
+    srf_tf = numpy_to_tf(srf)
+    lr_msi_tf = apply_srf_tf(lr_hsi_tf, srf_tf)
+    endmember_signatures_tf = numpy_to_tf(endmember_signatures)
 
-    return hr_msi, lr_msi, lr_hsi, downsampled_lr_hsi, endmember_signatures
+    return hr_msi_tf, lr_msi_tf, lr_hsi_tf, downsampled_lr_hsi, endmember_signatures_tf
 
 
-def get_gpu_memory_mb():
-    """
-    Return current GPU memory usage in MB for GPU:0.
-
-    If no compatible GPU is available, return NaN rather than failing.
-    """
+def reset_gpu_peak_memory() -> None:
     try:
-        mem_info = tf.config.experimental.get_memory_info("GPU:0")
-        return mem_info["current"] / (1024 ** 2)
+        if tf.config.list_physical_devices("GPU"):
+            tf.config.experimental.reset_memory_stats("GPU:0")
     except Exception:
-        return float("nan")
+        pass
+
+
+def get_gpu_peak_memory_mb() -> float:
+    try:
+        if tf.config.list_physical_devices("GPU"):
+            mem_info = tf.config.experimental.get_memory_info("GPU:0")
+            return float(mem_info["peak"]) / (1024.0**2)
+    except Exception:
+        pass
+    return float("nan")
 
 
 def infer_and_analyze_model_performance_tf(model, sample_inputs):
-    """
-    Analyzes model complexity: FLOPs, parameters, inference time, and GPU memory usage.
-    
-    Parameters:
-    - model (tf.keras.Model): The model to evaluate.
-    - sample_inputs (list of tf.Tensor): List of input tensors matching the model's expected input.
-    """
-    # 1) Convert sample_inputs into a concrete function
+    """Profile full-image FLOPs, parameter count, and GPU-synchronized inference time."""
     inputs = [x for x in sample_inputs if x is not None]
     input_signature = [tf.TensorSpec(shape=inp.shape, dtype=inp.dtype) for inp in inputs]
 
-    # Properly trace the model using a callable
     @tf.function
     def model_fn_1(msi):
-        return model(msi, None)                 # prior defaults to None in model
+        hsi_hat, _ = model(msi, None)
+        return hsi_hat
 
     @tf.function
     def model_fn_2(msi, prior):
-        return model(msi, prior)
+        hsi_hat, _ = model(msi, prior)
+        return hsi_hat
 
     if len(inputs) == 1:
         concrete_func = model_fn_1.get_concrete_function(*input_signature)
-        run_fn = model_fn_1
     elif len(inputs) == 2:
         concrete_func = model_fn_2.get_concrete_function(*input_signature)
-        run_fn = model_fn_2
     else:
         raise ValueError("sample_inputs must be [msi] or [msi, prior].")
 
-    # 2) Freeze the graph
-    frozen_func = convert_variables_to_constants_v2(concrete_func)
-    graph_def = frozen_func.graph.as_graph_def()
-
-    # 3) Compute FLOPs
+    flops = float("nan")
+    original_stdout = sys.stdout
     try:
-        original_stdout = sys.stdout
+        frozen_func = convert_variables_to_constants_v2(concrete_func)
+        graph_def = frozen_func.graph.as_graph_def()
         sys.stdout = iot.StringIO()
-
         with tf.Graph().as_default() as graph:
             tf.compat.v1.import_graph_def(graph_def, name="")
             run_meta = tf.compat.v1.RunMetadata()
             opts = tf.compat.v1.profiler.ProfileOptionBuilder.float_operation()
             opts["output"] = "none"
-            flops = tf.compat.v1.profiler.profile(
+            prof = tf.compat.v1.profiler.profile(
                 graph=graph,
                 run_meta=run_meta,
-                options=opts
-            ).total_float_ops
+                options=opts,
+            )
+            flops = prof.total_float_ops if prof is not None else float("nan")
+    except Exception:
+        flops = float("nan")
     finally:
         sys.stdout = original_stdout
 
-    # 4) Count parameters and record starting GPU memory
-    num_params = np.sum([np.prod(v.shape) for v in model.trainable_variables])
-    start_mem = get_gpu_memory_mb()
+    num_params = int(np.sum([np.prod(v.shape) for v in model.trainable_variables]))
 
-    # 5) Time inference
+    # Warm-up graph once before timing
+    _ = concrete_func(*inputs).numpy()
+
     start = time.perf_counter()
-    SR_image, abundances = run_fn(*inputs)
-    end = time.perf_counter()
-    inference_time = end - start
+    sr_tf = concrete_func(*inputs)
+    sr_np = sr_tf.numpy()  # Synchronize GPU before stopping timer
+    inference_time = time.perf_counter() - start
 
-    # 6) GPU memory
-    end_mem = get_gpu_memory_mb()
-    mem_used = end_mem - start_mem
+    peak_mem_mb = get_gpu_peak_memory_mb()
+    return sr_np, num_params, flops, peak_mem_mb, inference_time
 
-    return SR_image, abundances, num_params, flops, mem_used, inference_time
 
-def batched_inference(model, msi, prior=None, batch_size=None, pbar_desc="Inference"):
-    """
-    Runs model(msi[, prior]) over spatial tiles and stitches the outputs.
-    Expects model to return (sr, abundances) Tensors.
-
-    msi   : np.ndarray | tf.Tensor, shape (H, W, C_msi)
-    prior : None | np.ndarray | tf.Tensor, shape (H, W, C_prior) aligned with msi
-    batch_size : int | None  (tile size); if None runs full image
-    """
-    # Convert inputs to NumPy for easy slicing
-    if isinstance(msi, tf.Tensor):   msi   = msi.numpy()
-    if isinstance(prior, tf.Tensor): prior = prior.numpy() if prior is not None else None
+def batched_inference(model, msi, prior=None, batch_size=None):
+    if isinstance(msi, tf.Tensor):
+        msi = msi.numpy()
+    if isinstance(prior, tf.Tensor):
+        prior = prior.numpy()
 
     H, W, _ = msi.shape
     bs = batch_size or max(H, W)
@@ -475,311 +284,292 @@ def batched_inference(model, msi, prior=None, batch_size=None, pbar_desc="Infere
     xs = list(range(0, W, bs))
 
     SR_full = None
-    AB_full = None
-
-    pbar = tqdm(total=len(ys) * len(xs), desc=pbar_desc)
     for y0 in ys:
         y1 = min(H, y0 + bs)
         for x0 in xs:
             x1 = min(W, x0 + bs)
-
-            patch_msi   = tf.constant(msi[y0:y1, x0:x1, :], dtype=tf.float32)
-            patch_prior = None if prior is None else tf.constant(prior[y0:y1, x0:x1, :], dtype=tf.float32)
-
-            sr_patch, ab_patch = model(patch_msi, patch_prior)  # -> Tensors
-            sr_patch = sr_patch.numpy()
-            ab_patch = ab_patch.numpy()
-
-            # Lazy allocate output arrays using channel dims from first patch
+            patch_msi = tf.constant(msi[y0:y1, x0:x1, :], dtype=tf.float32)
+            patch_prior = (
+                None
+                if prior is None
+                else tf.constant(prior[y0:y1, x0:x1, :], dtype=tf.float32)
+            )
+            sr_patch, _ = model(patch_msi, patch_prior)
+            sr_np = sr_patch.numpy()
             if SR_full is None:
-                SR_full = np.zeros((H, W, sr_patch.shape[-1]), dtype=sr_patch.dtype)
-            if AB_full is None:
-                AB_full = np.zeros((H, W, ab_patch.shape[-1]), dtype=ab_patch.dtype)
+                SR_full = np.zeros((H, W, sr_np.shape[-1]), dtype=np.float32)
+            SR_full[y0:y1, x0:x1, :] = sr_np
 
-            SR_full[y0:y1, x0:x1, :] = sr_patch
-            AB_full[y0:y1, x0:x1, :] = ab_patch
+    return SR_full
 
-            pbar.update(1)
-    pbar.close()
-    return SR_full, AB_full
 
 class MSItoHSI_MLP(Model):
-    def __init__(self, endmember_signatures, hidden_size=1024):
-        """
-        Initializes a small MLP model that estimates abundances from MSI and reconstructs HSI using fixed endmember signatures.
+    """SpectraMorph Latent Estimation Network + fixed NMF linear mixing decoder."""
 
-        Parameters:
-            endmember_signatures (np.ndarray or tf.Tensor): Matrix of shape (K, C_hsi)
-            hidden_size (int): Number of units in each hidden layer
-        """
-        super(MSItoHSI_MLP, self).__init__()
-        
-        # Store fixed endmember signatures E (K, C_hsi)
+    def __init__(self, endmember_signatures, hidden_size: int = 1024):
+        super().__init__()
         E = tf.convert_to_tensor(endmember_signatures, dtype=tf.float32)
         self.E = tf.constant(E, dtype=tf.float32)
         self.K = int(E.shape[0])
         self.C_hsi = int(E.shape[1])
-        
-        # Define the MLP layers explicitly
-        self.layer1 = Dense(hidden_size, activation='relu', dtype=tf.float32)
-        
-        # Abundance layer (K outputs, softmax for sum-to-one)
-        self.abundance_layer = Dense(self.K, activation='linear', dtype=tf.float32)
 
-    def call(self, msi, prior_hsi):
-        """
-        Forward pass of the model.
+        self.layer1 = Dense(hidden_size, activation="relu", dtype=tf.float32)
+        # Unconstrained linear latent weights ("ALLE")
+        self.abundance_layer = Dense(self.K, activation="linear", dtype=tf.float32)
 
-        Parameters:
-            msi (tf.Tensor): MSI image of shape (H, W, c_msi)
-            prior_hsi (tf.Tensor): Downsampled lr hsi to construct Coarse Spectral Prior for training from
-
-        Returns:
-            hsi_hat (tf.Tensor): Reconstructed HSI image of shape (H, W, C_hsi)
-        """
-        # 1) Grab dynamic sizes
+    def call(self, msi, prior_hsi=None):
         H = tf.shape(msi)[0]
         W = tf.shape(msi)[1]
 
-        # 2) Flatten inputs
-        msi = tf.reshape(msi, [H * W, -1])
-
+        msi_flat = tf.reshape(msi, [H * W, -1])
         if prior_hsi is not None:
-            prior_hsi = tf.reshape(prior_hsi, [H * W, -1])
-            x = tf.concat([msi, prior_hsi], axis=-1) # [batch, c+C]
+            prior_flat = tf.reshape(prior_hsi, [H * W, -1])
+            x = tf.concat([msi_flat, prior_flat], axis=-1)
         else:
-            x = msi
+            x = msi_flat
 
-        # 3) Forward through MLP
         x = self.layer1(x)
+        abundances = self.abundance_layer(x)
+        hsi_hat_flat = tf.matmul(abundances, self.E)
 
-        # 4) Estimate abundances
-        abundances = self.abundance_layer(x)  # (H*W, K)
+        hsi_hat = tf.reshape(hsi_hat_flat, [H, W, self.C_hsi])
+        abundances_3d = tf.reshape(abundances, [H, W, self.K])
+        return hsi_hat, abundances_3d
 
-        # 5) Linear mixing using endmember signatures E
-        hsi_hat_flat = tf.matmul(abundances, self.E)  # (H*W, C_hsi)
-
-        # 6) Reshape outputs
-        hsi_hat = tf.reshape(hsi_hat_flat, [H, W, self.C_hsi])     # (H, W, C_hsi)
-        abundances = tf.reshape(abundances, [H, W, self.K])        # (H, W, K)
-
-        return hsi_hat, abundances
 
 def train_mlp(
-    lr_msi, 
-    lr_hsi, 
-    lr_lr_hsi, 
-    endmember_signatures, 
-    epochs, 
-    init_lr, 
-    max_lr, 
-    final_lr, 
-    hidden_size,
-    batch_size=1024):
-    """
-    Trains the MLP to estimate abundance maps from msi inputs per pixel.
-
-    Parameters:
-        lr_msi (tf.Tensor): Low-res MSI (h,w,c)
-        lr_hsi (tf.Tensor): Low-res HSI (h,w,C)
-        lr_lr_hsi (tf.Tensor): Downsampled Low res HSI (h/prior_downsample, w/prior_downsample, C) if using Coarse Spectral Prior else None
-        endmember_signatures (tf.Tensor): Endmember signatures obtained from NMF (c,C)
-        epochs (int): Total number of epochs
-        init_lr (float): Initial learning rate
-        max_lr (float): Peak learning rate
-        final_lr (float): Learning rate at end of training
-        hidden_size (int): Number of hidden units in MLP
-        batch_size (int): Spatial tile size (B), if None, trains on the full image
-
-    Returns:
-        trained_model (tf.keras.Model): Trained MLP model to estimate abundance maps from msi
-    """
-
-    # Instantiating the model
+    lr_msi,
+    lr_hsi,
+    lr_lr_hsi,
+    endmember_signatures,
+    epochs: int = 2500,
+    init_lr: float = 1e-3,
+    max_lr: float = 1e-2,
+    final_lr: float = 1e-6,
+    hidden_size: int = 1024,
+    batch_size: int | None = None,
+    show_progress: bool = False,
+):
+    """Train the SpectraMorph MLP with a compiled TF graph step."""
     model = MSItoHSI_MLP(endmember_signatures=endmember_signatures, hidden_size=hidden_size)
+    H, W, _ = lr_msi.shape
 
-    H, W, c = lr_msi.shape
-    _, _, C = lr_hsi.shape
-    
-    # Compute prior if given
     if lr_lr_hsi is not None:
-        ratio = H // lr_lr_hsi.shape[0]
-        x, y = tf.range(W), tf.range(H)
-        xx, yy = tf.meshgrid(x, y)
-        a = tf.clip_by_value(tf.math.floordiv(yy, ratio), 0, tf.shape(lr_lr_hsi)[0] - 1)
-        b = tf.clip_by_value(tf.math.floordiv(xx, ratio), 0, tf.shape(lr_lr_hsi)[1] - 1)
-        coords = tf.stack([a, b], axis=-1)
-        prior_hsi = tf.gather_nd(lr_lr_hsi, coords)
+        prior_hsi = upsample_nearest_prior_tf(lr_lr_hsi, H, W)
+        _ = model(lr_msi[:1, :1, :], prior_hsi[:1, :1, :])
     else:
         prior_hsi = None
+        _ = model(lr_msi[:1, :1, :], None)
 
-    # Defining the optimizer
-    optimizer = tf.keras.optimizers.Adam(learning_rate=init_lr)
-    # Defining the loss function
+    lr_var = tf.Variable(init_lr, trainable=False, dtype=tf.float32)
+    optimizer = tf.keras.optimizers.Adam(learning_rate=lr_var)
     mae = tf.keras.losses.MeanAbsoluteError()
 
-    # Define One-Cycle LR schedule
-    def one_cycle_lr(epoch, total_epochs, init_lr, max_lr, final_lr, pct_up=0.3):
-        if epoch < pct_up * total_epochs:
-            # Linear ramp-up
-            return init_lr + (max_lr - init_lr) * (epoch / (pct_up * total_epochs))
-        else:
-            # Linear ramp-down
-            return max_lr - (max_lr - final_lr) * ((epoch - pct_up * total_epochs) / ((1 - pct_up) * total_epochs))
+    def one_cycle_lr(epoch_idx: int) -> float:
+        if epochs <= 1:
+            return float(init_lr)
+        up_steps = max(1.0, 0.3 * float(epochs))
+        if epoch_idx < up_steps:
+            return float(init_lr + (max_lr - init_lr) * (epoch_idx / up_steps))
+        down_denom = max(1.0, float(epochs - 1) - up_steps)
+        progress = min(1.0, max(0.0, (float(epoch_idx) - up_steps) / down_denom))
+        return float(max_lr - (max_lr - final_lr) * progress)
 
-    # Training loop
-    pbar = tqdm(range(1, epochs + 1), desc="Training Model", unit="epoch")
-    for epoch in pbar:
-        current_lr = one_cycle_lr(epoch, epochs, init_lr, max_lr, final_lr)
-        optimizer.learning_rate.assign(current_lr)
+    @tf.function
+    def train_step_no_prior(x_msi, y_hsi):
+        with tf.GradientTape() as tape:
+            pred, _ = model(x_msi, None)
+            loss = mae(y_hsi, pred)
+        grads = tape.gradient(loss, model.trainable_variables)
+        optimizer.apply_gradients(zip(grads, model.trainable_variables))
+        return loss
 
-        # full-image training
+    @tf.function
+    def train_step_with_prior(x_msi, x_prior, y_hsi):
+        with tf.GradientTape() as tape:
+            pred, _ = model(x_msi, x_prior)
+            loss = mae(y_hsi, pred)
+        grads = tape.gradient(loss, model.trainable_variables)
+        optimizer.apply_gradients(zip(grads, model.trainable_variables))
+        return loss
+
+    iterator = range(epochs)
+    pbar = tqdm(iterator, desc="Training SpectraMorph", unit="epoch") if show_progress else iterator
+
+    last_loss = None
+    for epoch_idx in pbar:
+        current_lr = one_cycle_lr(epoch_idx)
+        lr_var.assign(current_lr)
+
         if batch_size is None:
-            with tf.GradientTape() as tape:
-                pred_lr_hsi, estimated_abundances = model(lr_msi, prior_hsi)
-                loss = mae(lr_hsi, pred_lr_hsi)
-            grads = tape.gradient(loss, model.trainable_variables)
-            optimizer.apply_gradients(zip(grads, model.trainable_variables))
-            pbar.set_postfix(loss=f"{loss.numpy():.4f}", lr=f"{current_lr:.2e}")
-
-        # tiled/batched training
+            if prior_hsi is None:
+                last_loss = train_step_no_prior(lr_msi, lr_hsi)
+            else:
+                last_loss = train_step_with_prior(lr_msi, prior_hsi, lr_hsi)
+            if show_progress and (epoch_idx % 100 == 0 or epoch_idx == epochs - 1):
+                pbar.set_postfix(loss=f"{float(last_loss.numpy()):.4f}", lr=f"{current_lr:.2e}")
         else:
             epoch_loss = 0.0
             count = 0
-
-            # Iterate over non-overlapping spatial tiles (ragged edges handled by slicing)
             for y0 in range(0, H, batch_size):
                 y1 = min(H, y0 + batch_size)
                 for x0 in range(0, W, batch_size):
                     x1 = min(W, x0 + batch_size)
-
                     sub_msi = lr_msi[y0:y1, x0:x1, :]
                     sub_hsi = lr_hsi[y0:y1, x0:x1, :]
-
-                    # Slice the precomputed prior for the current tile (if available)
-                    sub_prior = None if prior_hsi is None else prior_hsi[y0:y1, x0:x1, :]
-
-                    with tf.GradientTape() as tape:
-                        pred_lr_hsi, estimated_abundances = model(sub_msi, sub_prior)
-                        loss = mae(sub_hsi, pred_lr_hsi)
-
-                    grads = tape.gradient(loss, model.trainable_variables)
-                    optimizer.apply_gradients(zip(grads, model.trainable_variables))
-
-                    epoch_loss += float(loss.numpy())
+                    if prior_hsi is None:
+                        step_loss = train_step_no_prior(sub_msi, sub_hsi)
+                    else:
+                        step_loss = train_step_with_prior(
+                            sub_msi,
+                            prior_hsi[y0:y1, x0:x1, :],
+                            sub_hsi,
+                        )
+                    if show_progress and (epoch_idx % 100 == 0 or epoch_idx == epochs - 1):
+                        epoch_loss += float(step_loss.numpy())
                     count += 1
+            if show_progress and (epoch_idx % 100 == 0 or epoch_idx == epochs - 1):
+                pbar.set_postfix(
+                    average_loss=f"{epoch_loss / max(count, 1):.4f}",
+                    lr=f"{current_lr:.2e}",
+                )
 
-            # report average patch loss
-            avg_loss = epoch_loss / max(count, 1)
-            pbar.set_postfix(average_loss=f"{avg_loss:.4f}", lr=f"{current_lr:.2e}")
+    if last_loss is not None:
+        _ = float(last_loss.numpy())
 
     return model
+
 
 def run_pipeline(
     HR_MSI,
     LR_HSI,
     srf,
-    psf=None, 
+    psf=None,
     metadata=None,
-    num_endmembers=7,
-    epochs=2500,
-    init_lr=1e-3,
-    max_lr=1e-2,
-    final_lr=1e-6,
-    hidden_size=1024,
-    spec_prior=False, 
-    prior_downsample=4,
-    training_batch_size=None,
-    inference_batch_size=None,
-    synthetic=False,
-    return_format='png'
+    num_endmembers: int | str | None = "paper_auto",
+    epochs: int = 2500,
+    init_lr: float = 1e-3,
+    max_lr: float = 1e-2,
+    final_lr: float = 1e-6,
+    hidden_size: int = 1024,
+    spec_prior: bool | str = "auto",
+    prior_downsample: int = 4,
+    training_batch_size: int | None = None,
+    inference_batch_size: int | None = None,
+    show_progress: bool = False,
 ):
+    """HyperBench-facing SpectraMorph pipeline."""
+    _ = psf
+    reset_gpu_peak_memory()
 
-    """
-    Runs the entire SpectraMorph pipeline end to end.
-    """
+    resolved_k = resolve_paper_endmembers(
+        num_endmembers,
+        metadata,
+        num_hsi_bands=int(LR_HSI.shape[-1]),
+    )
+    use_spec_prior = (
+        (int(HR_MSI.shape[-1]) == 1)
+        if spec_prior == "auto"
+        else bool(spec_prior)
+    )
 
-    # Start training timing
     start_time = time.perf_counter()
-
-    # Obtaining the tensorflow tensors of all the required inputs
     hr_msi, lr_msi, lr_hsi, lr_lr_hsi, endmember_signatures = prepare_inputs(
-        HR_MSI, LR_HSI, srf, num_endmembers, spec_prior=spec_prior, prior_downsample=prior_downsample
+        HR_MSI,
+        LR_HSI,
+        srf,
+        resolved_k,
+        spec_prior=use_spec_prior,
+        prior_downsample=prior_downsample,
     )
 
-    # Train the MLP on low resolution input-target pair to learn to estimate abundances from msi per pixel
     trained_model = train_mlp(
-        lr_msi, lr_hsi, lr_lr_hsi, endmember_signatures, epochs, init_lr, max_lr, final_lr,
-        hidden_size, batch_size=training_batch_size
+        lr_msi,
+        lr_hsi,
+        lr_lr_hsi,
+        endmember_signatures,
+        epochs=epochs,
+        init_lr=init_lr,
+        max_lr=max_lr,
+        final_lr=final_lr,
+        hidden_size=hidden_size,
+        batch_size=training_batch_size,
+        show_progress=show_progress,
     )
+    training_time = time.perf_counter() - start_time
 
-    # End timing
-    end_time = time.perf_counter()
-    training_time = end_time - start_time
-
-    H, W, c = hr_msi.shape
-    _, _, C = lr_hsi.shape
-
-    if spec_prior:
-        h, w, _ = lr_hsi.shape
-        ratio = H // h
-        x, y = tf.range(W), tf.range(H)
-        xx, yy = tf.meshgrid(x, y)
-        a = tf.clip_by_value(tf.math.floordiv(yy, ratio), 0, tf.shape(lr_hsi)[0] - 1)
-        b = tf.clip_by_value(tf.math.floordiv(xx, ratio), 0, tf.shape(lr_hsi)[1] - 1)
-        coords = tf.stack([a, b], axis=-1)
-        prior = tf.gather_nd(lr_hsi, coords)
-    else:
-        prior = None
+    H, W, _ = hr_msi.shape
+    prior = upsample_nearest_prior_tf(lr_hsi, H, W) if use_spec_prior else None
 
     if inference_batch_size is None:
-        print("Inferring on all input pixels...")
-        SR_image, abundances, num_params, flops, mem_used, inference_time = infer_and_analyze_model_performance_tf(
-            trained_model,
-            sample_inputs=[hr_msi, prior]
+        SR_image, num_params, flops, peak_mem_mb, inference_time = (
+            infer_and_analyze_model_performance_tf(
+                trained_model,
+                sample_inputs=[hr_msi, prior],
+            )
         )
-        SR_image = tf_to_numpy(SR_image)
     else:
-        print("Inferring on ", inference_batch_size*inference_batch_size, " pixels per batch...")
-        SR_image, abundances = batched_inference(
-            trained_model, hr_msi, prior=prior, batch_size=inference_batch_size
+        infer_start = time.perf_counter()
+        SR_image = batched_inference(
+            trained_model,
+            hr_msi,
+            prior=prior,
+            batch_size=inference_batch_size,
         )
+        inference_time = time.perf_counter() - infer_start
+        num_params = int(np.sum([np.prod(v.shape) for v in trained_model.trainable_variables]))
+        flops = float("nan")
+        peak_mem_mb = get_gpu_peak_memory_mb()
 
-    # We comment the author's endmember signature and abundance like latent estimates plotting since we are running in pure python
-    # endmember_signatures_img = plot_endmember_signatures(endmember_signatures, normalize=False, return_format=return_format)
-    # alle_img = plot_abundance_maps(abundances, num_endmembers=num_endmembers, return_format=return_format)
-
-    # Ouputting the super resolved image (HR HSI)
-    SR_image = np.clip(SR_image, 0, 1)
+    SR_image = np.clip(SR_image, 0.0, 1.0).astype(np.float32)
 
     stats = {
         "framework": "tensorflow",
+        "num_endmembers": int(resolved_k),
+        "spec_prior": bool(use_spec_prior),
         "training_time_sec": float(training_time),
         "inference_time_sec": float(inference_time),
         "num_parameters": int(num_params),
         "flops": float(flops) if not isinstance(flops, (int, np.integer)) else int(flops),
-        "gpu_memory_mb": float(mem_used),
+        "gpu_memory_mb": float(peak_mem_mb),
+        "gpu_peak_memory_mb": float(peak_mem_mb),
     }
-    
+
     return SR_image, stats
 
-class SpectraMorphPipeline:
-    def run_pipeline(self, HR_MSI, LR_HSI, srf, psf=None, metadata=None):
-        return run_pipeline(HR_MSI, LR_HSI, srf, psf, metadata)
-################################
 
-# ------------------------------------------------------------
-# Config handling
-# ------------------------------------------------------------
+class SpectraMorphPipeline:
+    def __init__(
+        self,
+        num_endmembers: int | str | None = "paper_auto",
+        spec_prior: bool | str = "auto",
+        **kwargs,
+    ):
+        self.num_endmembers = num_endmembers
+        self.spec_prior = spec_prior
+        self.kwargs = kwargs
+
+    def run_pipeline(self, HR_MSI, LR_HSI, srf, psf=None, metadata=None):
+        return run_pipeline(
+            HR_MSI,
+            LR_HSI,
+            srf,
+            psf=psf,
+            metadata=metadata,
+            num_endmembers=self.num_endmembers,
+            spec_prior=self.spec_prior,
+            **self.kwargs,
+        )
+
+
 def normalize_config(cfg):
     if isinstance(cfg, BenchmarkConfig):
         return cfg
 
     data = dict(cfg)
-
     method_name = data.pop("method_name", "SpectraMorph")
 
-    if "degradation_specs" in data:
+    if "degradation_specs" in data and data["degradation_specs"] is not None:
         data["degradation_specs"] = [
             DegradationSpec(**spec) for spec in data["degradation_specs"]
         ]
@@ -791,13 +581,12 @@ def normalize_config(cfg):
 
 def main():
     if len(sys.argv) != 2:
-        print("Usage: python run_benchmark.py <config.yaml|json>")
+        print("Usage: python spectramorph_hyperbench_pipeline.py <config.yaml|json>")
         sys.exit(1)
 
     config_path = Path(sys.argv[1])
     config = normalize_config(load_benchmark_config(config_path))
 
-    # Inspect scene once
     scene = load_hsi(config.scene_path, key=config.scene_key)
     gt_hsi = normalize_image(scene)
 
@@ -805,9 +594,7 @@ def main():
     print("Shape:", gt_hsi.shape)
     print()
 
-    # Adapter
     method_name = getattr(config, "_method_name", "SpectraMorph")
-
     adapter = PipelineAdapter(
         pipeline=SpectraMorphPipeline(),
         name=method_name,
@@ -817,17 +604,8 @@ def main():
         device="auto",
     )
 
-    print("Running benchmark with config:", config_path)
-    print("Method:", method_name)
-
     results = run_benchmark(adapter, config)
-
-    print("\nRows:", len(results.rows))
-
-    for i, row in enumerate(results.rows):
-        print(f"\nRow {i}")
-        for k, v in row.items():
-            print(f"  {k}: {v}")
+    print(f"\nCompleted {len(results.rows)} cases.")
 
 
 if __name__ == "__main__":
