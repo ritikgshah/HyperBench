@@ -177,16 +177,18 @@ def _count_wrapper_flops_analytical(wrapper: SpectralSRWrapper, h: int, w: int) 
     return int(pixels * macs_per_pixel)
 
 
-def compute_flops_c2ff(wrapper: SpectralSRWrapper, hr_msi_t: torch.Tensor) -> int:
+def compute_flops_c2ff(wrapper: SpectralSRWrapper, hr_msi_t: torch.Tensor) -> tuple[int, int]:
+    """Return ``(true_flops, macs)`` where ``true_flops = 2 * macs`` matches TF's float_operation profiler."""
     try:
         from fvcore.nn import FlopCountAnalysis  # type: ignore
 
         wrapper.eval()
         with torch.no_grad():
-            return int(FlopCountAnalysis(wrapper, (hr_msi_t,)).total())
+            macs = int(FlopCountAnalysis(wrapper, (hr_msi_t,)).total())
     except Exception:
         _, _, h, w = hr_msi_t.shape
-        return _count_wrapper_flops_analytical(wrapper, h, w)
+        macs = _count_wrapper_flops_analytical(wrapper, h, w)
+    return int(2 * macs), int(macs)
 
 
 def _build_lr_msi_fmsi(
@@ -319,7 +321,7 @@ def run_pipeline(
 
     inference_params = int(sum(p.numel() for p in wrapper.parameters()))
     total_train_params = int(inference_params + sum(p.numel() for p in msaf.parameters()))
-    flops = compute_flops_c2ff(wrapper, hr_msi_t)
+    flops, macs = compute_flops_c2ff(wrapper, hr_msi_t)
 
     with torch.no_grad():
         _ = wrapper(hr_msi_t)
@@ -350,6 +352,7 @@ def run_pipeline(
         "num_parameters": int(inference_params),
         "total_training_parameters": int(total_train_params),
         "flops": int(flops),
+        "macs": int(macs),
         "gpu_memory_mb": float(peak_mem_mb),
         "gpu_peak_memory_mb": float(peak_mem_mb),
     }

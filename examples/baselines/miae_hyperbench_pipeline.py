@@ -121,17 +121,18 @@ def _count_aenet_flops_analytical(model: "AENet", h: int, w: int) -> int:
     return int(pixels * macs_per_pixel)
 
 
-def compute_flops_miae(model: "AENet", inputs: tuple[torch.Tensor, torch.Tensor]) -> int:
-    """Compute FLOPs via fvcore when installed, falling back to exact 1x1 Conv2d MACs."""
+def compute_flops_miae(model: "AENet", inputs: tuple[torch.Tensor, torch.Tensor]) -> tuple[int, int]:
+    """Return ``(true_flops, macs)`` where ``true_flops = 2 * macs`` matches TF's float_operation profiler."""
     try:
         from fvcore.nn import FlopCountAnalysis  # type: ignore
 
         model.eval()
         with torch.no_grad():
-            return int(FlopCountAnalysis(model, inputs).total())
+            macs = int(FlopCountAnalysis(model, inputs).total())
     except Exception:
         _, _, h, w = inputs[0].shape
-        return _count_aenet_flops_analytical(model, h, w)
+        macs = _count_aenet_flops_analytical(model, h, w)
+    return int(2 * macs), int(macs)
 
 
 class BlurDown:
@@ -394,7 +395,7 @@ def run_pipeline(
 
     model.eval()
     num_params = int(sum(p.numel() for p in model.parameters() if p.requires_grad))
-    flops = compute_flops_miae(model, (hsi_up, msi_t))
+    flops, macs = compute_flops_miae(model, (hsi_up, msi_t))
 
     with torch.no_grad():
         # Warm-up once before timing inference
@@ -426,6 +427,7 @@ def run_pipeline(
         "inference_time_sec": float(inference_time),
         "num_parameters": int(num_params),
         "flops": int(flops),
+        "macs": int(macs),
         "gpu_memory_mb": float(peak_mem_mb),
         "gpu_peak_memory_mb": float(peak_mem_mb),
     }

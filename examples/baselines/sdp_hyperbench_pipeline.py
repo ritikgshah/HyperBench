@@ -579,9 +579,9 @@ class SDPForwardWrapper(nn.Module):
         t_one = torch.tensor([int(self.sdm.timesteps // 2)], dtype=torch.long, device=hsi_lr.device)
         xt = self.sdm.diff.q_sample(spec, t_one.expand(spec.size(0)), noise)
         eps = self.sdm.diff.denoise_fn(xt, t_one)
-        _ = blur(x, self.psf_hs, int(C_hs))[..., :h_lr, :w_lr]
-        _ = F.conv2d(x, self.srf_t)
-        return eps
+        y_pred = blur(x, self.psf_hs, int(C_hs))[..., :h_lr, :w_lr]
+        z_pred = F.conv2d(x, self.srf_t)
+        return eps, y_pred, z_pred
 
 
 def _count_sdp_step_flops_analytical(
@@ -607,17 +607,18 @@ def compute_flops_sdp(
     hsi_lr_infer: torch.Tensor,
     msi_hr_infer: torch.Tensor,
     psf_shape: tuple[int, int],
-) -> int:
+) -> tuple[int, int]:
+    """Return ``(true_flops, macs)`` where ``true_flops = 2 * macs`` matches TF's float_operation profiler."""
     try:
         from fvcore.nn import FlopCountAnalysis  # type: ignore
 
         wrapper.eval()
         with torch.no_grad():
-            return int(FlopCountAnalysis(wrapper, (hsi_lr_infer, msi_hr_infer)).total())
+            macs = int(FlopCountAnalysis(wrapper, (hsi_lr_infer, msi_hr_infer)).total())
     except Exception:
         _, c_hs, _, _ = hsi_lr_infer.shape
         _, c_ms, h_hr, w_hr = msi_hr_infer.shape
-        return _count_sdp_step_flops_analytical(
+        macs = _count_sdp_step_flops_analytical(
             wrapper.sdm,
             psf_shape=psf_shape,
             c_hs=int(c_hs),
@@ -625,6 +626,7 @@ def compute_flops_sdp(
             h_hr=int(h_hr),
             w_hr=int(w_hr),
         )
+    return int(2 * macs), int(macs)
 
 
 def run_pipeline(
@@ -754,7 +756,7 @@ def run_pipeline(
             torch.cuda.synchronize(dev)
         single_step_inf_time = time.perf_counter() - t0_inf
 
-    flops_single_step = compute_flops_sdp(
+    flops_single_step, macs_single_step = compute_flops_sdp(
         wrapper,
         hsi_lr_t,
         msi_hr_4d,
@@ -776,6 +778,7 @@ def run_pipeline(
         "inference_time_sec": float(single_step_inf_time),
         "num_parameters": int(num_params),
         "flops": int(flops_single_step),
+        "macs": int(macs_single_step),
         "total_optimization_flops": int(flops_single_step * int(timesteps) * int(inner_K)),
         "gpu_memory_mb": float(overall_peak_mem_mb),
         "gpu_peak_memory_mb": float(overall_peak_mem_mb),
