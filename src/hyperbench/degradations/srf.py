@@ -76,10 +76,11 @@ def _build_hydice_dc_mall_wavelengths() -> Array:
 def _build_aviris_ksc_wavelengths() -> Array:
     """Return the 176 retained NASA AVIRIS band centers (nm) for Kennedy Space Center.
 
-    AVIRIS samples 224 channels across 400-2500 nm (~9.4 nm spacing); water
-    absorption and low-SNR bands are removed leaving 176 VNIR+SWIR bands.
+    Classic 1996 224-channel AVIRIS (Spectrometers A-D) spans ~370-2500 nm
+    (~9.55 nm spacing); dropping noisy UV/boundary bands 1-4 and water-absorption
+    windows leaves 176 VNIR+SWIR channels spanning ~408-2424 nm (0.4-2.5 um).
     """
-    all_224 = np.linspace(400.0, 2495.0, 224, dtype=np.float64)
+    all_224 = np.linspace(370.0, 2500.0, 224, dtype=np.float64)
     # Standard AVIRIS KSC excisions: 1-based water/edge bands leaving 176 channels
     dropped_1based = set(
         list(range(1, 5))
