@@ -1,101 +1,83 @@
-# HyperBench Documentation
+# HyperBench Documentation (v0.2.0)
 
-This documentation provides a complete guide to using HyperBench for benchmarking
-fusion-based hyperspectral super-resolution (HSR) methods.
+This documentation provides a complete guide to **HyperBench v0.2.0**, a
+physics-consistent, model-agnostic benchmarking framework for fusion-based
+hyperspectral super-resolution (HSR).
 
-HyperBench is designed for scenarios where a high-resolution hyperspectral image
-(HR-HSI) is reconstructed by fusing:
+HyperBench reconstructs and evaluates a high-resolution hyperspectral image (HR-HSI)
+produced by fusing:
 
-- a low-resolution hyperspectral image (LR-HSI), and
-- a high-resolution multispectral image (HR-MSI)
+- a **low-resolution hyperspectral image (LR-HSI)** of shape `(H/r, W/r, B)`, and
+- a **high-resolution multispectral image (HR-MSI)** of shape `(H, W, C)`.
 
-The framework handles synthetic degradation, evaluation, and experiment logging,
-while users supply the reconstruction model.
+The framework manages scene loading, synthetic degradation generation, framework
+adapters, validation/clipping, native float64 metrics, CPU/GPU split workflows, and
+schema-safe CSV logging, while users supply the reconstruction model.
 
 ---
 
 ## Getting Started
 
-If you are new to HyperBench, begin here:
-
-- [Quickstart](./quickstart.md): `quickstart.md`  
-  A minimal end-to-end workflow demonstrating how to load data, generate degradations,
-  run a pipeline, and compute metrics.
-
-- [Core concepts](./core-concepts.md): `core-concepts.md`  
-  Explanation of LR-HSI, HR-MSI, PSF, SRF, and the fusion-based HSR setting.
+- [Quickstart](./quickstart.md) — Minimal end-to-end v0.2 workflow: load, crop,
+  normalize, generate system-PSF & physical-SRF degradations, run a pipeline, and
+  compute metrics.
+- [Core Concepts](./core-concepts.md) — Fusion-based HSR, system PSF composition
+  $K = P_{\text{optics}} \circledast B_r$, physical scene wavelengths, cropping,
+  clipping diagnostics, and CPU/GPU split evaluation.
+- [Datasets Guide](../data/README.md) — Provenance, `.mat` keys, 32-aligned shapes,
+  wavelength spans, and compatible MSI sensors for all 5 canonical scenes.
 
 ---
 
 ## Running Experiments
 
-- [Configuration files](./config-files.md): `config-files.md`  
-  Defines how to specify experiments using YAML or JSON.
-
-- [Command Line Interface (CLI) usage](./cli.md): `cli.md`  
-  Run benchmarks directly from the command line.
+- [Configuration Files](./config-files.md) — Complete YAML and JSON field reference
+  for explicit specs, parameter sweeps, v0.2 physics controls, and resume/caching.
+- [Command-Line Interface (CLI)](./cli.md) — Using `hyperbench prepare`,
+  `hyperbench run`, `hyperbench score`, and `cli/run_demo.py`.
 
 ---
 
 ## Model Integration
 
-- [Pipeline interface](./pipeline-interface.md): `pipeline-interface.md`  
-  Defines the required `run_pipeline(...)` interface for all models.
-
-- [Model integration guide](./model-integration.md): `model-integration.md`  
-  Practical guidance for integrating real-world models.
-
+- [Pipeline Interface](./pipeline-interface.md) — The `run_pipeline(...)` contract,
+  input shapes, `metadata` keys, and optional model telemetry (`stats`).
+- [Adapters](./adapters.md) — `PipelineAdapter`, `CallableAdapter`,
+  `TorchModelAdapter`, `TensorFlowModelAdapter`, device placement, and shape policies.
+- [Model Integration Guide](./model-integration.md) — Step-by-step walkthrough for
+  wrapping PyTorch, TensorFlow, or NumPy research models (with pointers to all 6
+  public example integrations in `examples/`).
 
 ---
 
 ## Framework Components
 
-- [IO](./io.md): `io.md`  
-  Loading and validating hyperspectral scenes.
-
-- [Degradations](./degradations.md): `degradations.md`  
-  PSFs, SRFs, and synthetic input generation.
-
-- [Metrics](./metrics.md): `metrics.md`  
-  Evaluation metrics and their interpretation.
-
-- [Visualization](./visualization.md): `visualization.md`  
-  Built-in tools for inspecting data and degradations.
-
-- [Adapters](./adapters.md): `adapters.md`  
-  Model wrappers and backend handling.
+- [IO](./io.md) — Loading MATLAB v5 and v7.3 (HDF5) `.mat` cubes and validating shapes.
+- [Degradations](./degradations.md) — All 10 corrected optical PSFs, system PSF
+  composition, physical SRFs, wavelength coverage gating, and v0.1 bridge flags.
+- [Metrics](./metrics.md) — Native float64 RMSE, PSNR, SSIM, UIQI, exact-ratio ERGAS,
+  masked SAM (in degrees), and canonical CSV output columns.
+- [Visualization](./visualization.md) — Built-in plotting helpers for bands, RGB
+  composites, PSFs, SRFs, and pixel spectra.
 
 ---
 
-## Reference
+## Reference & Release Notes
 
-- [API refence](./api-reference.md): `api-reference.md`  
-  Detailed descriptions of all public functions, classes, and modules.
+- [API Reference](./api-reference.md) — Complete verified reference of public exports
+  in `hyperbench`.
+- [Changelog & v0.1 → v0.2 Migration Guide](../CHANGELOG.md) — Detailed summary of
+  all breaking changes, fixes, and compatibility flags.
 
 ---
 
 ## Recommended Reading Order
 
-For most users, the following order is recommended:
+1. [Quickstart](./quickstart.md)
+2. [Core Concepts](./core-concepts.md)
+3. [Pipeline Interface](./pipeline-interface.md)
+4. [Configuration Files](./config-files.md)
+5. [CLI Usage](./cli.md)
 
-1. Quickstart  
-2. Core Concepts  
-3. Pipeline Interface  
-4. Configuration Files  
-5. CLI Usage  
-
-After that, refer to module-specific documentation as needed.
-
----
-
-## Summary
-
-HyperBench is structured to support:
-
-- reproducible benchmarking  
-- consistent synthetic degradations  
-- standardized evaluation metrics  
-- flexible model integration  
-
-The documentation is organized to guide users from basic usage to advanced
-integration and full benchmark execution.
+Afterward, consult the component guides (`degradations.md`, `metrics.md`, `adapters.md`)
+and the 7 interactive notebooks in [notebooks/summary.md](../notebooks/summary.md).

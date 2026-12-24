@@ -1,5 +1,6 @@
 scene_path: ../../data/DC_data.mat
 scene_key: dc
+scene_name: dc_mall
 
 output_csv_path: ./outputs/SpectraLift_python_explicit_deg_results.csv
 
@@ -12,6 +13,13 @@ psf_sigmas:
 psf_kernel_radii:
   - 7
 
+downsample_mode: system
+psf_given_to_methods: system
+wavelength_mode: physical
+min_srf_coverage: 0.80
+skip_incompatible_srf: true
+crop_scene_multiple: 32
+
 degradation_specs:
   - downsample_ratio: 4
     msi_band_count: 4
@@ -19,22 +27,12 @@ degradation_specs:
     spectral_snr_db: 40.0
 
   - downsample_ratio: 8
-    msi_band_count: 4
+    msi_band_count: 3
     spatial_snr_db: 30.0
     spectral_snr_db: 40.0
 
-  - downsample_ratio: 16
-    msi_band_count: 4
-    spatial_snr_db: 25.0
-    spectral_snr_db: 40.0
-
-  - downsample_ratio: 32
-    msi_band_count: 4
-    spatial_snr_db: 20.0
-    spectral_snr_db: 40.0
-
   - downsample_ratio: 8
-    msi_band_count: 3
+    msi_band_count: 4
     spatial_snr_db: 30.0
     spectral_snr_db: 40.0
 
@@ -48,9 +46,23 @@ degradation_specs:
     spatial_snr_db: 30.0
     spectral_snr_db: 40.0
 
-clip_prediction_to_unit_interval: false
+  - downsample_ratio: 16
+    msi_band_count: 4
+    spatial_snr_db: 25.0
+    spectral_snr_db: 40.0
+
+  - downsample_ratio: 32
+    msi_band_count: 4
+    spatial_snr_db: 20.0
+    spectral_snr_db: 40.0
+
+clip_prediction_to_unit_interval: true
+prediction_clip_min: 0.0
+prediction_clip_max: 1.0
 
 save_csv: true
 flush_csv_after_each_case: true
-overwrite_csv_on_start: true
-fail_fast: true
+overwrite_csv_on_start: false
+resume: true
+seed: 42
+fail_fast: false

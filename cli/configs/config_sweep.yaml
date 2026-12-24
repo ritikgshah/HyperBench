@@ -1,7 +1,8 @@
-scene_path: ../data/DC_data.mat
+scene_path: ../../data/DC_data.mat
 scene_key: dc
+scene_name: dc_mall
 
-output_csv_path: ./outputs/sweep_results_yaml.csv
+output_csv_path: ../outputs/sweep_results_yaml.csv
 
 psf_names:
   - gaussian
@@ -12,6 +13,13 @@ psf_sigmas:
 
 psf_kernel_radii:
   - 7
+
+downsample_mode: system
+psf_given_to_methods: system
+wavelength_mode: physical
+min_srf_coverage: 0.80
+skip_incompatible_srf: true
+crop_scene_multiple: 32
 
 msi_band_counts:
   - 3
@@ -31,5 +39,7 @@ prediction_clip_max: 1.0
 
 save_csv: true
 flush_csv_after_each_case: true
-overwrite_csv_on_start: true
-fail_fast: true
+overwrite_csv_on_start: false
+resume: true
+seed: 42
+fail_fast: false

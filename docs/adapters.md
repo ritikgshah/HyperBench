@@ -1,214 +1,135 @@
 # Adapters
 
-HyperBench uses adapters to standardize how models are executed within the
-benchmarking pipeline.
+Adapters (`hyperbench.adapters`) decouple benchmark orchestration from framework-specific
+tensor layouts, device placement, batch dimensions, and spatial divisibility constraints.
 
-Adapters act as an interface between:
-
-- HyperBench (data generation, evaluation, logging)
-- user-defined model pipelines
-
-They ensure consistent handling of:
-
-- input formats
-- output formats
-- device selection
-- shape constraints
+All adapters inherit from `BaseAdapter` and operate on `ReconstructionInputs(lr_hsi, hr_msi, srf, psf, metadata)`.
 
 ---
 
-## Overview
+## 1. `PipelineAdapter` (Recommended)
 
-An adapter wraps a model or function so that HyperBench can call it in a
-uniform way across all experiments.
+Wraps either a **plain callable** `run_pipeline(...)` or an **object exposing
+`.run_pipeline(...)`**, converting inputs and outputs across `numpy`, `torch`, or
+`tensorflow`.
 
-In most cases, users will interact with:
-
-- PipelineAdapter (recommended)
-- CallableAdapter (simple use cases)
-
----
-
-## PipelineAdapter (Recommended)
-
-The PipelineAdapter is designed for modern workflows where the model exposes
-a `run_pipeline(...)` function.
-
-### Usage
+### Constructor Signature
 
 ```python
-from hyperbench.adapters import PipelineAdapter
+from hyperbench import PipelineAdapter
 
 adapter = PipelineAdapter(
-    pipeline_module="models/spectralift_pipeline.py",
-    method_name="SpectraLift",
-    input_backend="tensorflow",
-    output_backend="tensorflow",
-    device="auto",
+    pipeline=my_pipeline,         # callable OR object with .run_pipeline(...)
+    name="MyMethod",              # method_name recorded in CSV
+    input_backend="numpy",        # "numpy" | "tensorflow" | "torch"
+    output_backend=None,          # defaults to input_backend
+    add_batch_dim=True,           # True -> (1, H, W, C) / (1, C, H, W); False -> 3D
+    device="auto",                # "auto" | "cpu" | "cuda" | "/GPU:0"
+    shape_policy="strict",        # "strict" | "crop" | "pad"
+    hr_multiple=1,                # required divisibility of HR (H, W)
+    lr_multiple=1,                # required divisibility of LR (h, w)
+)
+```
+
+> **Note:** In Python code, pass your pipeline function or instance directly via
+> `pipeline=...` and the display label via `name=...`. For loading a pipeline file path
+> from disk, use the CLI (`hyperbench run --pipeline-module path/to/model.py --method-name ...`).
+
+### Backend Conversion Behavior
+
+| `input_backend` | Image Tensor Layout Passed to `run_pipeline` | `srf` / `psf` Type |
+| :--- | :--- | :--- |
+| `"numpy"` | `(H, W, C)` or `(1, H, W, C)` (`float32` `np.ndarray`) | 2D `float32` `np.ndarray` |
+| `"tensorflow"` | `(H, W, C)` or `(1, H, W, C)` (`tf.float32` tensor) | 2D `tf.float32` tensor |
+| `"torch"` | `(C, H, W)` or `(1, C, H, W)` (`torch.float32` tensor on `device`) | 2D `torch.float32` tensor on `device` |
+
+When `output_backend` is set, `PipelineAdapter` converts the returned prediction back to
+a channel-last `float32` NumPy `(H, W, B)` array and forwards any optional `stats` dict.
+
+---
+
+## 2. `CallableAdapter`
+
+Lightweight adapter for plain NumPy Python functions (with zero framework conversion
+overhead). Supports both `(lr_hsi, hr_msi, srf=..., psf=..., metadata=...)` and
+`(HR_MSI, LR_HSI, srf=..., psf=..., metadata=...)` signatures automatically, as well as
+optional `(prediction, stats)` return tuples.
+
+```python
+from hyperbench import CallableAdapter
+
+
+def my_fn(HR_MSI, LR_HSI, srf=None, psf=None, metadata=None):
+    scale = int(metadata["downsample_ratio"])
+    return np.repeat(np.repeat(LR_HSI, scale, axis=0), scale, axis=1)
+
+
+adapter = CallableAdapter(
+    fn=my_fn,
+    name="SimpleCallable",
+    shape_policy="strict",
+    hr_multiple=1,
+    lr_multiple=1,
 )
 ```
 
 ---
 
-### What it does
+## 3. `TorchModelAdapter`
 
-The adapter:
-
-1. Loads the pipeline module
-2. Locates `run_pipeline(...)`
-3. Converts inputs to the selected backend
-4. Executes the pipeline
-5. Converts outputs back to NumPy
-6. Returns prediction (and optional stats)
-
----
-
-## CallableAdapter
-
-The CallableAdapter wraps a Python callable directly.
-
-### Usage
+Directly wraps a `torch.nn.Module` (or callable) implementing
+`model(lr_hsi, hr_msi, srf=srf, psf=psf)` inside `torch.no_grad()` in `.eval()` mode.
+In v0.2, `TorchModelAdapter` fully honors both `"chw"` and `"hwc"` tensor layouts:
 
 ```python
-from hyperbench.adapters import CallableAdapter
+from hyperbench import TorchModelAdapter
 
-def my_model(inputs):
-    return prediction
-
-adapter = CallableAdapter(my_model)
+adapter = TorchModelAdapter(
+    model=my_torch_module,
+    device="cuda",
+    name="MyTorchNet",
+    shape_policy="pad",
+    hr_multiple=16,
+    lr_multiple=2,
+    input_layout="chw",   # "chw" or "hwc"
+    output_layout="chw",  # "chw" or "hwc"
+    add_batch_dim=True,
+)
 ```
 
-This is useful for quick testing or simple models.
-
 ---
 
-## Input and Output Backends
+## 4. `TensorFlowModelAdapter`
 
-Adapters support multiple frameworks:
-
-- numpy
-- tensorflow
-- torch
-
-### Input Backend
-
-Defines how inputs are passed to the model.
-
-### Output Backend
-
-Defines expected output type.
-
-If not specified, output backend defaults to input backend.
-
----
-
-## Device Handling
-
-Adapters support flexible device selection.
-
-Options include:
-
-- auto (default)
-- cpu
-- cuda (PyTorch)
-- /GPU:0 (TensorFlow)
-
-The adapter ensures that inputs are placed on the correct device.
-
----
-
-## Shape Policy
-
-Models often require inputs with specific spatial constraints.
-
-HyperBench supports three policies:
-
-### strict
-
-- No modification
-- Raises error if shapes are incompatible
-
----
-
-### crop
-
-- Crops inputs to satisfy divisibility constraints
-
----
-
-### pad
-
-- Pads inputs to satisfy constraints
-
----
-
-## Shape Constraints
-
-Adapters allow specifying:
-
-- hr_multiple (divisibility for HR inputs)
-- lr_multiple (divisibility for LR inputs)
-
-These ensure compatibility with model architectures.
-
----
-
-## Batch Dimension
-
-Some models require batched inputs.
-
-Use:
+Directly wraps a TensorFlow/Keras model implementing
+`model(lr_hsi, hr_msi, srf=srf, psf=psf)`:
 
 ```python
-add_batch_dim=True
+from hyperbench import TensorFlowModelAdapter
+
+adapter = TensorFlowModelAdapter(
+    model=my_keras_model,
+    name="MyKerasNet",
+    shape_policy="strict",
+    hr_multiple=1,
+    lr_multiple=1,
+    add_batch_dim=True,
+)
 ```
 
-This converts:
-
-(H, W, C) → (1, H, W, C)
-
 ---
 
-## Output Handling
+## Shape Policies (`strict`, `crop`, `pad`)
 
-After model execution, the adapter:
+Some architectures (e.g., multi-scale U-Nets) require spatial dimensions divisible by
+`hr_multiple` and/or `lr_multiple`:
 
-- converts output to NumPy
-- removes batch dimension (if added)
-- validates shape
-- passes result to HyperBench for evaluation
-
----
-
-## Stats Integration
-
-If the pipeline returns:
-
-```python
-return prediction, stats
-```
-
-the adapter forwards `stats` to HyperBench, which adds them to the CSV output.
-
----
-
-## Best Practices
-
-- Use PipelineAdapter for real models
-- Keep model logic inside `run_pipeline(...)`
-- Let HyperBench handle conversion and validation
-- Use shape policies only when necessary
-- Return stats for performance benchmarking
-
----
-
-## Summary
-
-Adapters provide:
-
-- a unified interface for all models
-- framework-agnostic execution
-- automatic data conversion
-- device and shape handling
-
-They are the bridge between user models and the HyperBench benchmarking system.
+- **`"strict"` (default):** Validates divisibility without modifying inputs; raises
+  `ShapeMismatchError` if violated. With HyperBench v0.2's default
+  `crop_scene_multiple=32`, standard ratios $r \in \{4, 8, 16, 32\}$ already satisfy
+  exact divisibility on every scene.
+- **`"crop"`:** Top-left crops `lr_hsi` and `hr_msi` consistently to satisfy
+  `hr_multiple` and `lr_multiple`. During `run_benchmark`, `gt_hsi` is **synchronously
+  cropped** to the exact same `(ch, cw, B)` region before metric evaluation.
+- **`"pad"`:** Reflect/edge-pads `lr_hsi` and `hr_msi` before calling the model, then
+  automatically crops the prediction back to the original `(H, W, B)` shape.

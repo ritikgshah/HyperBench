@@ -1,0 +1,43 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+wheels/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Testing & linters
+.pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+
+# Jupyter & IDEs
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
+
+# Datasets & large local benchmark artifacts (not tracked in git)
+data/*.mat
+data/*.npy
+data/*.npz
+data/*.h5
+data/*.tif
+data/*.tiff
+hyperbench_cache/
+/outputs/
+cli/outputs/
+predictions/
+*.log

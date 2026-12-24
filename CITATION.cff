@@ -1,0 +1,35 @@
+cff-version: 1.2.0
+title: "HyperBench: Standardizing and Scaling Synthetic Evaluation for Hyperspectral Super-Resolution"
+message: "If you use HyperBench in your research, please cite the software and associated paper below."
+type: software
+version: "0.2.0"
+license: MIT
+repository-code: "https://github.com/ritikgshah/HyperBench"
+url: "https://github.com/ritikgshah/HyperBench"
+authors:
+  - family-names: Shah
+    given-names: Ritik
+    email: rgshah@umass.edu
+    affiliation: "University of Massachusetts Amherst"
+  - family-names: Duarte
+    given-names: Marco F.
+    email: mduarte@umass.edu
+    affiliation: "University of Massachusetts Amherst"
+keywords:
+  - hyperspectral imaging
+  - hyperspectral super-resolution
+  - image fusion
+  - benchmarking
+  - point spread function
+  - spectral response function
+  - remote sensing
+preferred-citation:
+  type: article
+  title: "HyperBench: Standardizing and Scaling Synthetic Evaluation for Hyperspectral Super-Resolution"
+  authors:
+    - family-names: Shah
+      given-names: Ritik
+    - family-names: Duarte
+      given-names: Marco F.
+  year: 2026
+  journal: "arXiv preprint"

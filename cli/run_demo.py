@@ -1,24 +1,27 @@
-"""
-Unified HyperBench runner
+"""Standalone HyperBench v0.2.0 demonstration runner.
 
-This script runs either:
-- explicit benchmarks (via degradation_specs), or
-- sweep benchmarks (via parameter lists)
+Runs either explicit benchmarks (`degradation_specs`) or parameter sweeps
+(`msi_band_counts` + `downsample_ratio_to_spatial_snr_db`) defined in a
+YAML or JSON config file using a lightweight pure-NumPy nearest-neighbor
+baseline (no OpenCV/PyTorch/TensorFlow required).
 
-The behavior is entirely determined by the config file.
+Usage (from repository root):
+    python cli/run_demo.py cli/configs/config_explicit_degradation_specs.yaml
+    python cli/run_demo.py cli/configs/config_explicit_degradation_specs.json
+    python cli/run_demo.py cli/configs/config_sweep.yaml
+    python cli/run_demo.py cli/configs/config_sweep.json
 """
+
+from __future__ import annotations
 
 from pathlib import Path
-import csv
 import sys
 
-import cv2
 import numpy as np
 
 from hyperbench import (
-    BenchmarkConfig,
-    DegradationSpec,
     PipelineAdapter,
+    crop_scene_to_multiple,
     load_benchmark_config,
     load_hsi,
     normalize_image,
@@ -27,91 +30,82 @@ from hyperbench import (
 )
 
 
-# ------------------------------------------------------------
-# Demo pipeline (replace this with your real model later)
-# ------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Demo baseline pipeline (replace with your own HSR model)
+# ---------------------------------------------------------------------------
 def run_pipeline(HR_MSI, LR_HSI, srf, psf=None, metadata=None):
-    target_h = int(HR_MSI.shape[0])
-    target_w = int(HR_MSI.shape[1])
+    """Pure-NumPy nearest-neighbor upsampling baseline (for pipeline testing only)."""
+    target_h, target_w = int(HR_MSI.shape[0]), int(HR_MSI.shape[1])
+    lr_h, lr_w, _ = LR_HSI.shape
 
-    _, _, C_hsi = LR_HSI.shape
-    pred = np.empty((target_h, target_w, C_hsi), dtype=np.float32)
-
-    for ch in range(C_hsi):
-        pred[:, :, ch] = cv2.resize(
-            LR_HSI[:, :, ch],
-            (target_w, target_h),
-            interpolation=cv2.INTER_NEAREST,
-        )
-
+    row_idx = np.clip(
+        np.floor(np.arange(target_h) * (lr_h / float(target_h))).astype(np.int64),
+        0,
+        lr_h - 1,
+    )
+    col_idx = np.clip(
+        np.floor(np.arange(target_w) * (lr_w / float(target_w))).astype(np.int64),
+        0,
+        lr_w - 1,
+    )
+    pred = LR_HSI[np.ix_(row_idx, col_idx)].astype(np.float32)
     return pred, {"framework": "numpy"}
 
 
 class DemoPipeline:
+    """Object wrapper around ``run_pipeline`` (optional; functions also work directly)."""
+
     def run_pipeline(self, HR_MSI, LR_HSI, srf, psf=None, metadata=None):
-        return run_pipeline(HR_MSI, LR_HSI, srf, psf, metadata)
+        return run_pipeline(HR_MSI, LR_HSI, srf, psf=psf, metadata=metadata)
 
 
-# ------------------------------------------------------------
-# Config handling
-# ------------------------------------------------------------
-def normalize_config(cfg):
-    if isinstance(cfg, BenchmarkConfig):
-        return cfg
-
-    data = dict(cfg)
-
-    method_name = data.pop("method_name", "DemoMethod")
-
-    if "degradation_specs" in data:
-        data["degradation_specs"] = [
-            DegradationSpec(**spec) for spec in data["degradation_specs"]
-        ]
-
-    config = BenchmarkConfig(**data)
-    setattr(config, "_method_name", method_name)
-    return config
-
-
-def main():
+def main() -> None:
     if len(sys.argv) != 2:
-        print("Usage: python run_benchmark.py <config.yaml|json>")
+        print("Usage: python cli/run_demo.py <config.yaml|json>")
         sys.exit(1)
 
     config_path = Path(sys.argv[1])
-    config = normalize_config(load_benchmark_config(config_path))
+    config = load_benchmark_config(config_path)
 
-    # Inspect scene once
+    # Inspect the aligned, normalized ground-truth scene once
     scene = load_hsi(config.scene_path, key=config.scene_key)
-    gt_hsi = normalize_image(scene)
+    if config.crop_scene_multiple and config.crop_scene_multiple > 1:
+        scene = crop_scene_to_multiple(scene, config.crop_scene_multiple)
+    gt_hsi = (
+        normalize_image(
+            scene,
+            lower_percentile=config.lower_percentile,
+            upper_percentile=config.upper_percentile,
+        )
+        if config.normalize_inputs
+        else scene
+    )
 
-    print_data_stats(gt_hsi, name="GT HSI")
-    print("Shape:", gt_hsi.shape)
+    print_data_stats(gt_hsi, name="GT HSI (aligned)")
     print()
-
-    # Adapter
-    method_name = getattr(config, "_method_name", "DemoMethod")
 
     adapter = PipelineAdapter(
         pipeline=DemoPipeline(),
-        name=method_name,
+        name="DemoNearestBaseline",
         input_backend="numpy",
         output_backend="numpy",
         add_batch_dim=False,
         device="auto",
     )
 
-    print("Running benchmark with config:", config_path)
-    print("Method:", method_name)
-
+    print("Running HyperBench demo with config:", config_path)
     results = run_benchmark(adapter, config)
 
-    print("\nRows:", len(results.rows))
-
+    print("\nCompleted rows:", len(results.rows))
     for i, row in enumerate(results.rows):
-        print(f"\nRow {i}")
-        for k, v in row.items():
-            print(f"  {k}: {v}")
+        print(
+            f"  [{i + 1:02d}] {row.get('case_id')} | "
+            f"psf={row.get('psf_name')} | r={row.get('downsampling_ratio')} | "
+            f"c={row.get('msi_band_count')} | "
+            f"PSNR={row.get('PSNR', float('nan')):.2f} dB | "
+            f"SAM={row.get('SAM', float('nan')):.2f} deg | "
+            f"status={row.get('status')}"
+        )
 
 
 if __name__ == "__main__":

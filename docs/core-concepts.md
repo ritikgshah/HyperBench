@@ -1,242 +1,137 @@
 # Core Concepts
 
-This document explains the fundamental concepts behind HyperBench and the
-fusion-based hyperspectral super-resolution (HSR) setting it is designed for.
-
-Understanding these concepts will make it much easier to use the framework
-correctly and interpret results.
+This document explains the physical forward model and evaluation principles underlying
+**HyperBench v0.2.0** for fusion-based hyperspectral super-resolution (HSR).
 
 ---
 
 ## Fusion-Based Hyperspectral Super-Resolution
 
-HyperBench focuses on **fusion-based HSR**, where a high-resolution hyperspectral
-image (HR-HSI) is reconstructed by combining two complementary inputs:
+HyperBench evaluates **HSI–MSI fusion** under Wald's reduced-resolution protocol.
+Starting from a reference ground-truth hyperspectral cube $\mathbf{X} \in \mathbb{R}^{H \times W \times B}$,
+HyperBench synthesizes two complementary observations:
 
-- a **low-resolution hyperspectral image (LR-HSI)**
-- a **high-resolution multispectral image (HR-MSI)**
+- **Low-Resolution Hyperspectral Image (LR-HSI)** $\mathbf{Y} \in \mathbb{R}^{(H/r) \times (W/r) \times B}$:
+  preserves all $B$ spectral channels at reduced spatial resolution ($r \times$ coarser).
+- **High-Resolution Multispectral Image (HR-MSI)** $\mathbf{Z} \in \mathbb{R}^{H \times W \times C}$:
+  preserves full spatial resolution $(H, W)$ across $C \ll B$ broader spectral channels.
 
-Each input provides different information:
-
-- LR-HSI:
-  - high spectral resolution
-  - low spatial resolution
-
-- HR-MSI:
-  - high spatial resolution
-  - low spectral resolution
-
-The goal is to fuse these to recover a full-resolution hyperspectral image.
+A reconstruction method takes $(\mathbf{Z}, \mathbf{Y}, \mathbf{R}, \mathbf{K})$ (where
+$\mathbf{R}$ is the SRF and $\mathbf{K}$ is the spatial PSF, both optional for blind
+methods) and estimates $\widehat{\mathbf{X}} \in \mathbb{R}^{H \times W \times B}$.
 
 ---
 
-## Ground Truth (GT HSI)
+## Ground Truth Alignment & Normalization
 
-The starting point in HyperBench is a **ground truth hyperspectral image**:
-
-- Shape: (H, W, B)
-- H, W: spatial dimensions
-- B: number of spectral bands
-
-This image is assumed to be:
-
-- high spatial resolution
-- high spectral resolution
-
-All degradations are generated from this ground truth.
+1. **Spatial Multiple Cropping (`crop_scene_multiple=32`):**
+   Before degradation, scenes are top-left cropped so both $H$ and $W$ are divisible by
+   `crop_scene_multiple` (default `32`). This guarantees that every downsampling ratio
+   $r \in \{4, 8, 16, 32\}$ operates on the exact same reference cube without
+   ratio-dependent truncations.
+2. **Percentile Normalization (`normalize_inputs=True`):**
+   Ground-truth reflectance values are stretched using the `[1st, 99th]` percentiles
+   (`lower_percentile=1.0`, `upper_percentile=99.0`) and clipped to `[0, 1]` as `float32`.
+   This prevents extreme hot/dead sensor pixels from compressing the dynamic range of
+   the entire scene.
 
 ---
 
-## Low-Resolution Hyperspectral Image (LR-HSI)
+## Spatial Forward Model & System PSF (`downsample_mode="system"`)
 
-The LR-HSI is created by applying **spatial degradation** to the ground truth.
+In real pushbroom/frame imaging spectrometers, a coarse LR-HSI pixel integrates light
+that has passed through both the **optical PSF** $P_{\text{optics}}$ (diffraction,
+aberrations, atmospheric turbulence) and the **detector pixel footprint** $B_r$:
 
-This involves:
+$$
+\mathbf{Y} = \mathcal{S}_{r, o}\!\left(\mathbf{X} \circledast_{\text{symm}} \mathbf{K}\right) + \mathbf{N}_{\text{spatial}}, \qquad
+\mathbf{K} = P_{\text{optics}} \circledast B_r
+$$
 
-1. Blurring using a **Point Spread Function (PSF)**
-2. Downsampling by a factor `r`
+Key properties of HyperBench v0.2's spatial forward model:
 
-Resulting shape:
+1. **Explicit System PSF Composition:** `build_detector_box_kernel(r)` constructs a
+   centered, symmetric unit-sum box kernel $B_r$ (`r × r` for odd $r$; `(r+1) × (r+1)`
+   with half-weight edges `[0.5, 1, ..., 1, 0.5] / r` for even $r$, guaranteeing an
+   exact integer center pixel with zero half-pixel phase shift). `build_system_psf`
+   computes $\mathbf{K} = P_{\text{optics}} \circledast B_r$.
+2. **Symmetric Boundary Padding:** Band-wise convolution uses symmetric reflection
+   (`boundary="symm"`) rather than zero padding, eliminating artificial dark borders on
+   constant or bright edge pixels.
+3. **Exact Sampling Phase:** Subsampling $\mathcal{S}_{r, o}$ samples every $r$-th
+   pixel starting at the detector footprint center `sampling_offset = r // 2`.
+4. **Operator Consistency for Methods:** By default (`psf_given_to_methods="system"`),
+   HyperBench passes the exact composed system PSF $\mathbf{K}$ (plus `optics_psf`,
+   `system_psf`, and `sampling_offset` in `metadata`) so physics-based methods use the
+   identical linear operator applied during synthesis. Set `psf_given_to_methods="optics"`
+   to study deliberate kernel-mismatch robustness.
 
-(H / r, W / r, B)
-
-The LR-HSI retains full spectral information but loses spatial detail.
-
----
-
-## High-Resolution Multispectral Image (HR-MSI)
-
-The HR-MSI is created by applying **spectral degradation** to the ground truth.
-
-This involves:
-
-1. Applying a **Spectral Response Function (SRF)**
-2. Reducing spectral dimensionality
-
-Resulting shape:
-
-(H, W, C)
-
-where `C` is the number of multispectral bands (e.g., 3, 4, 8, 16).
-
-The HR-MSI retains spatial resolution but loses spectral detail.
+*(Legacy v0.1 behavior — zero-padded optical PSF convolution + `cv2.INTER_AREA` — is
+preserved via `downsample_mode="area"` for v0.1 $\to$ v0.2 bridge comparisons.)*
 
 ---
 
-## Point Spread Function (PSF)
+## Spectral Forward Model & Physical Wavelength Registry
 
-A PSF models the spatial blur introduced by an imaging system.
+Spectral degradation projects $\mathbf{X}$ onto $C$ multispectral bands through a
+row-normalized Spectral Response Function (SRF) matrix $\mathbf{R} \in \mathbb{R}^{C \times B}$:
 
-In HyperBench, PSFs are used to simulate spatial degradation when generating LR-HSI.
+$$
+\mathbf{Z} = \mathbf{X}\,\mathbf{R}^\top + \mathbf{N}_{\text{spectral}}, \qquad \sum_{b=1}^{B} R_{c, b} = 1.
+$$
 
-Examples of supported PSFs include:
+In v0.2 (`wavelength_mode="physical"`, default):
 
-- Gaussian
-- Airy
-- Moffat
-- Sinc
-- and others
-
-Key parameters:
-
-- sigma (controls blur strength)
-- kernel size
-
----
-
-## Spectral Response Function (SRF)
-
-An SRF defines how hyperspectral bands are combined to produce multispectral bands.
-
-It is represented as a matrix:
-
-(C_msi, B_hsi)
-
-Each row corresponds to one MSI band and defines how it is formed from HSI bands.
-
-SRFs simulate the spectral characteristics of real sensors.
+- HyperBench maps known hyperspectral scenes to their **true physical band-center
+  wavelengths (in nm)** (HYDICE Washington DC Mall, AVIRIS Kennedy Space Center,
+  Hyperion Botswana, ROSIS-03 Pavia University & Pavia Centre, CASI University of
+  Houston) or accepts user-provided `wavelengths`.
+- Each Gaussian MSI band (IKONOS `c=3, 4`, WorldView-2 `c=8`, WorldView-3 `c=16`) is
+  verified to have at least `min_srf_coverage=0.80` (80%) of its spectral integral
+  within the scene's wavelength span. Physically incompatible pairs (such as SWIR
+  WorldView-3 on VNIR-only ROSIS Pavia scenes) are cleanly skipped (`skip_incompatible_srf=True`)
+  or raise `UnsupportedSRFError`, rather than silently stretching wavelengths across
+  unrelated parts of the spectrum.
 
 ---
 
-## Downsampling Ratio
+## Additive Noise (Band-Wise AWGN)
 
-The downsampling ratio `r` controls the spatial resolution reduction:
+Both degradations add independent band-wise zero-mean Gaussian noise scaled to target
+signal-to-noise ratios (`spatial_snr_db` for LR-HSI and `spectral_snr_db` for HR-MSI):
 
-- LR-HSI shape becomes (H / r, W / r, B)
+$$
+\sigma_b^2 = \frac{\frac{1}{N_p}\sum_{i} I_{i,b}^2}{10^{\mathrm{SNR}_{\mathrm{dB}} / 10}}.
+$$
 
-Typical values:
-
-- 4
-- 8
-- 16
-- 32
-
-Higher values correspond to more challenging reconstruction tasks.
+Pass `snr_db = float("inf")` for noiseless ablation runs. Each benchmark case seeds its
+random generators deterministically from `case.seed` so results never depend on case
+ordering.
 
 ---
 
-## Noise and SNR
+## Output Validation, Clipping Diagnostics & Evaluation
 
-HyperBench allows adding noise during degradation:
-
-- spatial noise (for LR-HSI)
-- spectral noise (for HR-MSI)
-
-Noise is controlled using **Signal-to-Noise Ratio (SNR)** in decibels (dB).
-
-Lower SNR means more noise.
-
----
-
-## Degradation Pipeline
-
-The complete synthetic pipeline is:
-
-1. Start with ground truth HSI
-2. Generate LR-HSI:
-   - apply PSF
-   - downsample
-   - add spatial noise
-3. Generate HR-MSI:
-   - apply SRF
-   - add spectral noise
-
-These two inputs are then passed to the model.
+1. **Shape & Finiteness Validation:** Every prediction must be finite with exact shape
+   `(H, W, B)` (matching cropped GT when an adapter uses `shape_policy="crop"`).
+2. **Optional Unit-Interval Clipping:** When `clip_prediction_to_unit_interval=True`
+   (default), predictions are clipped to `[prediction_clip_min, prediction_clip_max]`
+   (`[0.0, 1.0]`), and the exact fraction of clipped voxels is logged in
+   `prediction_clipped_fraction` for full transparency.
+3. **Native Float64 Metrics:** All six metrics (`RMSE`, `PSNR`, `SSIM`, `UIQI`, `ERGAS`,
+   `SAM`) run in float64 with zero 8-bit quantization and exact $100 / r$ ERGAS scaling.
 
 ---
 
-## Model Reconstruction
+## Decoupled CPU / GPU Cloud Execution
 
-The model receives:
+To avoid wasting GPU compute on CPU-bound degradation synthesis or metric scoring,
+HyperBench v0.2 natively supports a three-stage workflow:
 
-- HR-MSI
-- LR-HSI
-- SRF (and optionally PSF)
-
-and produces:
-
-- predicted HR-HSI
-
-The output should match the ground truth shape:
-
-(H, W, B)
-
----
-
-## Normalization
-
-HyperBench typically normalizes inputs to a consistent range, usually:
-
-[0, 1]
-
-This ensures:
-
-- stable metric computation
-- fair comparisons across models
-
----
-
-## Clipping Policy
-
-Model outputs may not always lie in the expected range.
-
-HyperBench supports an optional clipping step:
-
-- clip predictions to [0, 1] before metric evaluation
-
-This is important because the ground truth is also normalized.
-
----
-
-## Evaluation Metrics
-
-HyperBench evaluates reconstruction quality using:
-
-- RMSE
-- PSNR
-- SSIM
-- UIQI
-- ERGAS
-- SAM
-
-Each metric captures different aspects of reconstruction quality:
-
-- spatial fidelity
-- spectral fidelity
-- structural similarity
-
----
-
-## Summary
-
-HyperBench simulates a realistic fusion-based HSR scenario by:
-
-- starting from a high-quality ground truth
-- generating complementary degraded inputs (LR-HSI and HR-MSI)
-- evaluating how well a model reconstructs the original image
-
-Understanding these components is essential for:
-
-- designing experiments
-- interpreting results
-- integrating models correctly
+1. **Prepare (CPU):** `prepare_benchmark_cache` / `hyperbench prepare` materializes
+   `gt_hsi.npz`, `manifest.json`, and per-case `case_*.npz` degraded inputs once.
+2. **Run (GPU):** `run_benchmark` loads cached inputs, executes the model on GPU with
+   `compute_metrics=False`, saves `prediction` `.npz` files, and logs raw GPU timings
+   and peak VRAM with crash-safe `resume=True`.
+3. **Score (CPU):** `score_saved_predictions` / `hyperbench score` computes all v0.2
+   (and optional `V1_*`) metrics on CPU and merges the GPU timing CSV.

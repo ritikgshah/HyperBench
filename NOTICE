@@ -1,0 +1,46 @@
+# Third-Party Notices and Attribution
+
+HyperBench core library code (`src/hyperbench/`, `cli/`, `docs/`, `notebooks/`, `tests/`)
+and the author-developed reference integrations (`examples/SpectraLift/`,
+`examples/SpectraMorph/`) are released under the MIT License (see `LICENSE`).
+
+## Baseline Integrations in `examples/baselines/`
+
+To support transparent, reproducible cross-method benchmarking, `examples/baselines/`
+includes clean-room HyperBench pipeline integrations of four published unsupervised
+hyperspectral super-resolution methods adapted to match their respective authors'
+published algorithms and official public repositories:
+
+1. **MIAE (Modality-Invariant Autoencoder)**
+   - Paper: J. Liu, Z. Wu, L. Xiao, and X.-J. Wu, *"Model Inspired Autoencoder for Unsupervised Hyperspectral Image Super-Resolution,"* IEEE Transactions on Geoscience and Remote Sensing (TGRS), vol. 60, 2022.
+   - Official repository: https://github.com/liuofficial/MIAE
+   - Integration file: `examples/baselines/miae_hyperbench_pipeline.py`
+
+2. **C2FF / UMC2FF (Unsupervised Multisensor Coarse-to-Fine Fusion)**
+   - Paper: J. Li, K. Zheng, L. Gao, Z. Han, Z. Li, and J. Chanussot, *"Unsupervised Multisensor Coarse-to-Fine Fusion for Hyperspectral Imagery Super-Resolution,"* IEEE Geoscience and Remote Sensing Letters (GRSL), vol. 20, 2023.
+   - Official repository: https://github.com/JiaxinLiCAS/UMC2FF_GRSL
+   - Integration file: `examples/baselines/c2ff_hyperbench_pipeline.py`
+
+3. **SDP (Spectral Diffusion Prior)**
+   - Paper: J. Liu, Z. Wu, and L. Xiao, *"A Spectral Diffusion Prior for Unsupervised Hyperspectral Image Super-Resolution,"* IEEE Transactions on Geoscience and Remote Sensing (TGRS), vol. 62, 2024.
+   - Official repository: https://github.com/liuofficial/SDP
+   - Integration file: `examples/baselines/sdp_hyperbench_pipeline.py`
+
+4. **SSSR (Self-Supervised Spectral-Spatial Super-Resolution)**
+   - Paper: A. Rajaei, M. Dalla Mura, et al., *"Hyperspectral and multispectral image fusion using a fast self-supervised spectral super-resolution approach,"* Scientific Reports, vol. 14, 2024.
+   - Official repository: https://github.com/rajaei-arash/SSSR-HSI-MSI-Fusion
+   - Integration file: `examples/baselines/sssr_hyperbench_pipeline.py`
+
+**Licensing note:** As of release, the four upstream baseline repositories above do not
+declare an explicit OSI-approved software license file in their repositories. Their
+integrations in `examples/baselines/` are provided solely for academic reproducibility,
+methodological verification, and comparative benchmarking. Users intending to reuse
+individual baseline methods outside academic evaluation should consult the respective
+original authors and repositories.
+
+## Hyperspectral Datasets
+
+HyperBench does **not** redistribute hyperspectral scene `.mat` files. See `data/README.md`
+for original sensor citations and public download links for Washington DC Mall (HYDICE),
+Kennedy Space Center (AVIRIS), Pavia University (ROSIS-03), Pavia Centre (ROSIS-03), and
+Botswana (EO-1 Hyperion).

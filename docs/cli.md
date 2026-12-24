@@ -1,230 +1,109 @@
 # Command-Line Interface (CLI)
 
-HyperBench provides a command-line interface for running benchmarks using
-configuration files and external model pipelines.
+Installing HyperBench registers the `hyperbench` command-line executable with three
+subcommands supporting both single-stage execution and zero-waste cloud CPU/GPU splits:
 
-The CLI enables fully reproducible and scriptable experiment workflows without
-writing additional Python code.
+- `hyperbench prepare` — Pre-generate degraded input caches on CPU (`0` GPU usage)
+- `hyperbench run` — Execute a benchmark sweep for any Python model pipeline
+- `hyperbench score` — Compute full-reference v0.2 (and optional v0.1 bridge) metrics on CPU from saved `.npz` predictions
 
----
-
-## Basic Usage
-
-The main entry point is:
+Check version and help at any time:
 
 ```bash
-hyperbench run --config config.yaml --pipeline-module path/to/model.py
-```
-
----
-
-## Command Overview
-
-### Top-Level Command
-
-```bash
+hyperbench --version
 hyperbench --help
 ```
 
-Displays available commands.
-
 ---
 
-### Run Command
+## 1. `hyperbench run`
+
+Executes a benchmark from a YAML or JSON configuration file and a user pipeline module.
 
 ```bash
-hyperbench run --help
+hyperbench run \
+  --config examples/SpectraLift/spectralift_config_explicit_degradations.yaml \
+  --pipeline-module examples/SpectraLift/spectralift_hyperbench_pipeline.py \
+  --method-name SpectraLift \
+  --input-backend numpy \
+  --output-backend numpy \
+  --device auto
 ```
 
-Runs a benchmark defined by a configuration file.
+### Arguments
+
+| Flag | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `--config` | Yes | — | Path to benchmark config file (`.yaml`, `.yml`, or `.json`). |
+| `--pipeline-module` | Yes | — | Path to a Python `.py` file exposing `run_pipeline(...)`, `PIPELINE`, `pipeline`, or `--pipeline-name`. |
+| `--pipeline-name` | No | `None` | Explicit attribute name inside `--pipeline-module` to use as the pipeline object. |
+| `--method-name` | No | `"pipeline_model"` | Method label written to the `method_name` CSV column. |
+| `--input-backend` | No | `"numpy"` | Input tensor type passed to the pipeline (`numpy`, `tensorflow`, `torch`). |
+| `--output-backend` | No | *(same as input)* | Expected output tensor type (`numpy`, `tensorflow`, `torch`). |
+| `--device` | No | `"auto"` | Device policy (`auto`, `cpu`, `cuda`, `/GPU:0`). |
+| `--shape-policy` | No | `"strict"` | Spatial alignment policy (`strict`, `crop`, `pad`). |
+| `--hr-multiple` | No | `1` | Required HR spatial divisibility multiple. |
+| `--lr-multiple` | No | `1` | Required LR spatial divisibility multiple. |
+| `--add-batch-dim` | No | `False` | Pass 4D batched inputs `(1, H, W, C)` or `(1, C, H, W)` to the pipeline. |
+| `--no-device-summary` | No | `False` | Suppress printing the PyTorch/TensorFlow device summary before execution. |
 
 ---
 
-## Required Arguments
+## 2. `hyperbench prepare` (CPU Stage)
 
-### --config
-
-Path to a configuration file.
-
-Supported formats:
-- YAML (.yaml, .yml)
-- JSON (.json)
-
-Example:
-```bash
---config configs/config.yaml
-```
-
----
-
-### --pipeline-module
-
-Path to a Python module that defines the model pipeline.
-
-The module must expose either:
-- a `run_pipeline(...)` function, or
-- an object containing this function
-
-Example:
-```bash
---pipeline-module models/spectralift_pipeline.py
-```
-
----
-
-## Optional Arguments
-
-### --pipeline-name
-
-Name of the pipeline object inside the module.
-
-Use this if the module does not expose `run_pipeline` at the top level.
-
----
-
-### --method-name
-
-Name used to identify the method in output results.
-
-Example:
-```bash
---method-name SpectraLift
-```
-
----
-
-### --input-backend
-
-Specifies how inputs are passed to the model.
-
-Options:
-- numpy
-- tensorflow
-- torch
-
-Example:
-```bash
---input-backend tensorflow
-```
-
----
-
-### --output-backend
-
-Specifies the expected output type from the model.
-
-Defaults to the same as input backend.
-
----
-
-### --device
-
-Controls where the model runs.
-
-Examples:
-- auto
-- cpu
-- cuda
-- /GPU:0 (TensorFlow)
-
-Example:
-```bash
---device auto
-```
-
----
-
-### --shape-policy
-
-Defines how input shapes are adjusted before being passed to the model.
-
-Options:
-- strict: no modification, raises error if incompatible
-- crop: crops input to required dimensions
-- pad: pads input to required dimensions
-
-Example:
-```bash
---shape-policy crop
-```
-
----
-
-### --hr-multiple
-
-Required divisibility constraint for high-resolution inputs.
-
----
-
-### --lr-multiple
-
-Required divisibility constraint for low-resolution inputs.
-
----
-
-### --add-batch-dim
-
-Adds a batch dimension to inputs before passing them to the model.
-
-Useful for frameworks that expect batched inputs.
-
----
-
-### --no-device-summary
-
-Disables printing of device and backend information at runtime.
-
----
-
-## Example Command
+Pre-computes `gt_hsi.npz`, `manifest.json`, and all valid `case_*.npz` degraded inputs
+on CPU so GPU runtimes never spend compute on spatial convolution or SRF synthesis:
 
 ```bash
-hyperbench run   --config configs/config.yaml   --pipeline-module models/spectralift_pipeline.py   --method-name SpectraLift   --input-backend tensorflow   --output-backend tensorflow   --device auto   --shape-policy strict   --hr-multiple 1   --lr-multiple 1   --add-batch-dim
+hyperbench prepare \
+  --config config.yaml \
+  --cache-dir ./cache/dc_mall
 ```
 
----
-
-## Execution Flow
-
-When the CLI is executed:
-
-1. The configuration file is loaded
-2. The model pipeline is imported
-3. Degradation cases are generated
-4. For each case:
-   - inputs are created
-   - inputs are converted to the selected backend
-   - the pipeline is executed
-   - outputs are converted back to NumPy
-   - optional clipping is applied
-   - metrics are computed
-   - results are written to CSV
+- `--config` *(required)*: Path to YAML/JSON benchmark config.
+- `--cache-dir` *(optional)*: Output directory (falls back to `config.cache_dir` or `./hyperbench_cache`).
 
 ---
 
-## Error Handling
+## 3. `hyperbench score` (CPU Stage)
 
-- If `fail_fast` is enabled in the config, execution stops on first error
-- Otherwise, failed cases are recorded and execution continues
+Scores saved `case_*.npz` predictions on CPU and merges raw GPU timing/VRAM telemetry:
+
+```bash
+hyperbench score \
+  --config config.yaml \
+  --predictions-dir ./predictions/dc_mall/MyMethod \
+  --timing-csv ./results/raw_dc_mall__MyMethod.csv \
+  --output-csv ./results/scored_dc_mall__MyMethod.csv \
+  --include-legacy-v1-metrics
+```
+
+| Flag | Required | Description |
+| :--- | :---: | :--- |
+| `--config` | Yes | Path to YAML/JSON benchmark config (used to load GT scene / cache and case ratios). |
+| `--predictions-dir` | Yes | Directory containing `case_*.npz` files written via `save_predictions_dir`. |
+| `--output-csv` | Yes | Destination path for the scored CSV table. |
+| `--timing-csv` | No | Optional GPU run CSV (`training_time_sec`, `gpu_peak_memory_mb`, etc.) to merge by `case_id`. |
+| `--include-legacy-v1-metrics` | No | Also append `V1_PSNR`, `V1_SSIM`, `V1_ERGAS`, and `V1_SAM` bridge columns. |
 
 ---
 
-## Best Practices
+## Exit Codes
 
-- Use YAML configs for readability
-- Use `flush_csv_after_each_case` for long experiments
-- Always specify `method-name` for clarity in results
-- Start with a small config before scaling up
+| Code | Meaning |
+| :---: | :--- |
+| `0` | Success (all executed cases succeeded) |
+| `1` | Benchmark completed with one or more failed cases |
+| `2` | Expected `HyperBenchError` (configuration, I/O, shape, or unsupported PSF/SRF) |
+| `3` | Unexpected runtime exception |
 
 ---
 
-## Summary
+## Standalone Demo Script (`cli/run_demo.py`)
 
-The CLI provides a complete interface for:
+For a minimal self-contained Python template demonstrating config loading,
+`PipelineAdapter`, and `run_benchmark`, see [cli/cli_README.md](../cli/cli_README.md):
 
-- loading configurations
-- running experiments
-- integrating external models
-- generating reproducible results
-
-It is the recommended way to run large-scale benchmarks with HyperBench.
+```bash
+python cli/run_demo.py cli/configs/config_explicit_degradation_specs.yaml
+```
