@@ -379,11 +379,17 @@ def run_calibration(
             wall = _safe_float(captured_row.get("runtime_seconds")) or 0.0
             base_mb = _safe_float(captured_row.get("gpu_baseline_memory_mb"))
             peak_mb = _safe_float(captured_row.get("gpu_peak_memory_mb") or captured_row.get("gpu_memory_mb"))
-            # Full-HR iterative methods (MIAE, SDP) scale ~linearly with pixel count; LR methods are faster on r>=8 than r=4!
-            if method_name in ("MIAE", "SDP"):
-                est_shard_sec = wall * px_equiv_290 * (0.78 if method_name == "MIAE" else 1.0)
+            # Realistic 290-case shard projection accounting for r=4 calibration vs r>=8 majority:
+            if method_name == "SDP":
+                est_shard_sec = wall * px_equiv_290
+            elif method_name == "MIAE":
+                # Official patch-batch MIAE uses constant ~40k HR px/step across scenes (faster on DC/Botswana edm=30 & r>=8)
+                est_shard_sec = wall * 195.0
+            elif method_name == "C2FF":
+                # r=4 has 4x-64x more LR pixels than r=8,16,32 (6 of 7 operating points)
+                est_shard_sec = wall * 145.0
             elif method_name == "SSSR":
-                est_shard_sec = wall * 110.0  # r=4 is 4x larger LR grid than r=8, 16x larger than r=16
+                est_shard_sec = wall * 110.0
             else:
                 est_shard_sec = wall * 290.0
 

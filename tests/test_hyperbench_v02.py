@@ -625,7 +625,56 @@ def test_official_method_fidelity_contracts():
         assert n1 == n2 and p1.grad is not None and p2.grad is not None
         assert torch.allclose(p2.grad, p1.grad, atol=1e-5, rtol=1e-4), f"grad mismatch on {n1}"
 
-    # 6. Method-shard planner builds 6 clean method shards (1 method per shard, 290 cases each = 1,740 total)
+    # 6. SDP folded timestep MLPSkipNet matches standard MLPSkipNet.forward in both outputs and input gradients
+    from baselines.sdp_hyperbench_pipeline import (
+        MLPSkipNet,
+        SpecDiffusionNet,
+        _pack_5layer_args,
+        _sdp_folded_5layer_eager,
+    )
+
+    torch.manual_seed(11)
+    sdm_test = SpecDiffusionNet(bands=12, layers=5, hidden=32, timesteps=20)
+    sdm_test.eval()
+    for p in sdm_test.parameters():
+        p.requires_grad = False
+    t_one = torch.tensor([7], dtype=torch.long)
+    xt_a = torch.randn(64, 12, requires_grad=True)
+    xt_b = xt_a.detach().clone().requires_grad_(True)
+    xt_c = xt_a.detach().clone().requires_grad_(True)
+    y_std = sdm_test.net(xt_a, t_one)
+    folded_w = sdm_test.net.precompute_timestep_weights(t_one)
+    y_fold = MLPSkipNet.forward_folded(xt_b, folded_w)
+    packed_w = _pack_5layer_args(folded_w)
+    assert packed_w is not None
+    y_pack = _sdp_folded_5layer_eager(xt_c, *packed_w)
+    assert torch.allclose(y_fold, y_std, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(y_pack, y_std, atol=1e-5, rtol=1e-5)
+    w_loss = torch.randn_like(y_std)
+    (y_std * w_loss).sum().backward()
+    (y_fold * w_loss).sum().backward()
+    (y_pack * w_loss).sum().backward()
+    assert xt_a.grad is not None and xt_b.grad is not None and xt_c.grad is not None
+    assert torch.allclose(xt_b.grad, xt_a.grad, atol=1e-5, rtol=1e-4)
+    assert torch.allclose(xt_c.grad, xt_a.grad, atol=1e-5, rtol=1e-4)
+
+    # 7. MIAE zero-padding interior patch conv matches full reflect-padded BlurDown interior exactly
+    for r_val, kh, hs_b, p_lr in ((4, 19, 3, 9), (8, 23, 2, 7), (16, 31, 1, 5)):
+        p_hr = p_lr * r_val
+        off = r_val // 2
+        pad_t = kh // 2
+        n_int = p_lr - 2 * hs_b
+        hr_s = off + hs_b * r_val - pad_t
+        hr_e = hr_s + (n_int - 1) * r_val + kh
+        x_p = torch.randn(2, 4, p_hr, p_hr)
+        psf_1 = torch.softmax(torch.randn(1, 1, kh, kh).view(1, -1), dim=-1).view(1, 1, kh, kh)
+        y_full = MIAEBlurDown(p_lr, p_lr, r_val, downsample_mode="system", sampling_offset=off)(x_p, psf_1, 4)
+        y_full_int = y_full[:, :, hs_b:-hs_b, hs_b:-hs_b]
+        x_sub = x_p[:, :, hr_s:hr_e, hr_s:hr_e].contiguous().view(8, 1, hr_e - hr_s, hr_e - hr_s)
+        y_fast_int = F.conv2d(x_sub, psf_1, stride=(r_val, r_val), padding=0, groups=1).view(2, 4, n_int, n_int)
+        assert torch.allclose(y_fast_int, y_full_int, atol=1e-6, rtol=1e-5)
+
+    # 8. Method-shard planner builds 6 clean method shards (1 method per shard, 290 cases each = 1,740 total)
     from baselines.study_protocol import build_all_phase1_jobs, plan_method_shards
 
     jobs = build_all_phase1_jobs(drive_root="/tmp/hb_check")

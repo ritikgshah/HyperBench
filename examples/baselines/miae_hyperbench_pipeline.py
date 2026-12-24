@@ -348,6 +348,52 @@ class AENet(nn.Module):
                     nn.init.constant_(m.bias.data, 0.0)
 
 
+def _extract_miae_gpu_patches(
+    hsi_t: torch.Tensor,
+    msi_t: torch.Tensor,
+    hsi_up: torch.Tensor,
+    *,
+    p_lr: int,
+    stride_lr: int,
+    ratio: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Extract overlapping `(LR_HSI, HR_MSI, HSI_up)` patches covering 100% of pixels on GPU.
+
+    Matches official `liuofficial/MIAE` `PatchDataset` (`patch_size = p_lr * r`,
+    `patch_stride = stride_lr * r`) while ensuring right/bottom edges are always covered.
+    """
+    _, _, h_lr, w_lr = hsi_t.shape
+    p_hr = p_lr * ratio
+
+    row_starts = list(range(0, h_lr - p_lr + 1, stride_lr))
+    if not row_starts or row_starts[-1] != h_lr - p_lr:
+        row_starts.append(h_lr - p_lr)
+    col_starts = list(range(0, w_lr - p_lr + 1, stride_lr))
+    if not col_starts or col_starts[-1] != w_lr - p_lr:
+        col_starts.append(w_lr - p_lr)
+
+    hsi_list = []
+    msi_list = []
+    up_list = []
+    for r0 in row_starts:
+        r1 = r0 + p_lr
+        hr0 = r0 * ratio
+        hr1 = hr0 + p_hr
+        for c0 in col_starts:
+            c1 = c0 + p_lr
+            hc0 = c0 * ratio
+            hc1 = hc0 + p_hr
+            hsi_list.append(hsi_t[0, :, r0:r1, c0:c1])
+            msi_list.append(msi_t[0, :, hr0:hr1, hc0:hc1])
+            up_list.append(hsi_up[0, :, hr0:hr1, hc0:hc1])
+
+    return (
+        torch.stack(hsi_list, dim=0).contiguous(),
+        torch.stack(msi_list, dim=0).contiguous(),
+        torch.stack(up_list, dim=0).contiguous(),
+    )
+
+
 def run_pipeline(
     HR_MSI: np.ndarray,
     LR_HSI: np.ndarray,
@@ -362,10 +408,12 @@ def run_pipeline(
     lam_A: float = 1.0,
     lam_B: float = 1.0,
     lam_C: float = 1e-3,
+    train_mode: str = "patch",
+    patch_target_pixels: int = 40000,
     device: str = "auto",
     show_progress: bool = False,
 ):
-    """HyperBench-facing MIAE reconstruction pipeline."""
+    """HyperBench-facing MIAE reconstruction pipeline following official `liuofficial/MIAE`."""
     meta = metadata or {}
     if psf is None:
         raise ValueError("MIAE requires a 2D PSF array (`inputs.psf`), got None.")
@@ -378,6 +426,7 @@ def run_pipeline(
         dev = torch.device(device)
 
     if dev.type == "cuda":
+        torch.backends.cudnn.benchmark = True
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.synchronize(dev)
@@ -405,9 +454,6 @@ def run_pipeline(
     msi_t = torch.from_numpy(np.ascontiguousarray(np.transpose(I_MS, (2, 0, 1))[None, ...])).to(dev)
     hsi_up = F.interpolate(hsi_t, size=(H, W), mode="bilinear", align_corners=False)
 
-    # Pre-transpose constant HR inputs once for zero-cat cuBLAS F.linear training
-    yu_flat = hsi_up[0].permute(1, 2, 0).contiguous().view(-1, hs_bands)
-    z_flat = torch.from_numpy(np.ascontiguousarray(I_MS.reshape(-1, ms_bands))).to(dev)
     srf_2d = torch.from_numpy(np.ascontiguousarray(srf_arr)).to(dev)
 
     # Flip kernel in system mode so F.conv2d performs true mathematical 2D convolution
@@ -415,69 +461,202 @@ def run_pipeline(
     psf_t = torch.from_numpy(psf_for_conv[None, None, ...]).to(dev)
 
     model = AENet(hs_bands=hs_bands, ms_bands=ms_bands, edm_num=resolved_edm, stage=stage).to(dev)
-    optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=lam_C)
+    try:
+        optimizer = optim.Adam(
+            model.parameters(),
+            lr=lr,
+            weight_decay=lam_C,
+            fused=(dev.type == "cuda"),
+        )
+    except Exception:
+        optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=lam_C)
     scheduler = optim.lr_scheduler.LambdaLR(
         optimizer,
         lr_lambda=lambda epoch: max(0.0, 1.0 - max(0, epoch + 1 - 1000) / 9000.0),
     )
 
     ker_size = int(psf_arr.shape[0])
+    kh, kw = int(psf_arr.shape[0]), int(psf_arr.shape[1])
     raw_hs_border = math.ceil((ker_size - 1) / 2.0 / max(1, ratio))
     max_safe_border = max(0, (min(h, w) - 1) // 2)
     hs_border = min(raw_hs_border, max_safe_border)
     ms_border = hs_border * ratio
 
-    hsi_target = (
-        hsi_t[:, :, hs_border:-hs_border, hs_border:-hs_border] if hs_border > 0 else hsi_t
-    )
-    msi_hwc_target = (
-        z_flat.view(H, W, ms_bands)[ms_border:-ms_border, ms_border:-ms_border, :]
-        if ms_border > 0
-        else z_flat.view(H, W, ms_bands)
-    )
-
-    blur_down = BlurDown(
-        out_h=h,
-        out_w=w,
-        ratio=ratio,
-        downsample_mode=downsample_mode,
-        sampling_offset=sampling_offset,
-    )
-
     spatial_weight = float(h * w)
     spectral_weight = float(H * W)
+
+    # Official `liuofficial/MIAE` `net.train()` patch mini-batch recipe (`~40,000` HR pixels/step):
+    # Ensure each LR patch retains at least a 3x3 interior after cropping `hs_border` on each side
+    # (exact match to official `5*r` patch with `hs_border=1` -> `3x3` interior).
+    p_lr = max(5, 2 * hs_border + 3)
+    use_patch_training = (
+        str(train_mode).strip().lower() == "patch"
+        and p_lr < h
+        and p_lr < w
+        and (H == h * ratio)
+        and (W == w * ratio)
+    )
 
     model.train()
     iterator = range(int(max_iter))
     pbar = tqdm(iterator, desc="MIAE Training", ncols=80) if show_progress else iterator
 
-    for _ in pbar:
-        X_flat = model.forward_flat(yu_flat, z_flat)
-        X_4d = X_flat.transpose(0, 1).contiguous().view(1, hs_bands, H, W)
-        Yhat = blur_down(X_4d, psf_t, groups=hs_bands)
-        Zhat_hwc = F.linear(X_flat, srf_2d, None).view(H, W, ms_bands)
+    if use_patch_training:
+        stride_lr = max(1, (p_lr * 3) // 5)
+        p_hr = p_lr * ratio
+        patches_hsi, patches_msi, patches_up = _extract_miae_gpu_patches(
+            hsi_t,
+            msi_t,
+            hsi_up,
+            p_lr=p_lr,
+            stride_lr=stride_lr,
+            ratio=ratio,
+        )
+        num_patches = int(patches_hsi.shape[0])
+        patch_bs = max(1, min(num_patches, int(round(float(patch_target_pixels) / float(p_hr * p_hr)))))
 
-        if hs_border > 0:
-            dY = Yhat[:, :, hs_border:-hs_border, hs_border:-hs_border] - hsi_target
-        else:
-            dY = Yhat - hsi_target
-        if ms_border > 0:
-            dZ = Zhat_hwc[ms_border:-ms_border, ms_border:-ms_border, :] - msi_hwc_target
-        else:
-            dZ = Zhat_hwc - msi_hwc_target
+        # Pre-transpose patch inputs to [N_patches, p_hr*p_hr, C] for fast cuBLAS F.linear
+        patches_up_flat = patches_up.permute(0, 2, 3, 1).contiguous().view(num_patches, p_hr * p_hr, hs_bands)
+        patches_msi_flat = patches_msi.permute(0, 2, 3, 1).contiguous().view(num_patches, p_hr * p_hr, ms_bands)
+        patches_hsi_crop = (
+            patches_hsi[:, :, hs_border:-hs_border, hs_border:-hs_border].contiguous()
+            if hs_border > 0
+            else patches_hsi
+        )
+        patches_msi_hwc_crop = (
+            patches_msi.permute(0, 2, 3, 1)[:, ms_border:-ms_border, ms_border:-ms_border, :].contiguous()
+            if ms_border > 0
+            else patches_msi.permute(0, 2, 3, 1).contiguous()
+        )
 
-        loss_spatial = torch.sum(torch.mean(torch.abs(dY), dim=(2, 3))) * spatial_weight
-        loss_spectral = torch.sum(torch.mean(torch.abs(dZ), dim=(0, 1))) * spectral_weight
-        loss = lam_A * loss_spatial + lam_B * loss_spectral
+        # In system mode, interior LR pixels [hs_border : p_lr - hs_border] depend strictly on
+        # HR pixels inside [0, p_hr], requiring ZERO reflect padding during patch training!
+        pad_top = kh // 2
+        pad_left = kw // 2
+        n_int_lr = p_lr - 2 * hs_border
+        hr_s_h = sampling_offset + hs_border * ratio - pad_top
+        hr_s_w = sampling_offset + hs_border * ratio - pad_left
+        hr_e_h = hr_s_h + (n_int_lr - 1) * ratio + kh
+        hr_e_w = hr_s_w + (n_int_lr - 1) * ratio + kw
+        direct_interior_conv = (
+            downsample_mode != "area"
+            and hs_border > 0
+            and n_int_lr > 0
+            and hr_s_h >= 0
+            and hr_s_w >= 0
+            and hr_e_h <= p_hr
+            and hr_e_w <= p_hr
+        )
+        blur_down_patch = BlurDown(
+            out_h=p_lr,
+            out_w=p_lr,
+            ratio=ratio,
+            downsample_mode=downsample_mode,
+            sampling_offset=sampling_offset,
+        )
 
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        optimizer.step()
-        model.edm.data.clamp_(0.0, 1.0)
-        scheduler.step()
+        # Shuffled epoch sampling on GPU (matches DataLoader(..., shuffle=True, drop_last=True))
+        perm = torch.randperm(num_patches, device=dev)
+        cursor = 0
+        for _ in pbar:
+            if cursor + patch_bs > num_patches:
+                perm = torch.randperm(num_patches, device=dev)
+                cursor = 0
+            idx = perm[cursor : cursor + patch_bs]
+            cursor += patch_bs
 
-        if show_progress:
-            pbar.set_postfix(loss=f"{float(loss.item()):.4f}")
+            up_b = patches_up_flat[idx].view(patch_bs * p_hr * p_hr, hs_bands)
+            msi_b = patches_msi_flat[idx].view(patch_bs * p_hr * p_hr, ms_bands)
+            hsi_tgt = patches_hsi_crop[idx]
+            msi_tgt = patches_msi_hwc_crop[idx]
+
+            X_flat = model.forward_flat(up_b, msi_b)
+            Zhat_hwc = F.linear(X_flat, srf_2d, None).view(patch_bs, p_hr, p_hr, ms_bands)
+            if ms_border > 0:
+                dZ = Zhat_hwc[:, ms_border:-ms_border, ms_border:-ms_border, :] - msi_tgt
+            else:
+                dZ = Zhat_hwc - msi_tgt
+
+            X_nchw = X_flat.view(patch_bs, p_hr, p_hr, hs_bands).permute(0, 3, 1, 2)
+            if direct_interior_conv:
+                X_sub = X_nchw[:, :, hr_s_h:hr_e_h, hr_s_w:hr_e_w].contiguous().view(
+                    patch_bs * hs_bands, 1, hr_e_h - hr_s_h, hr_e_w - hr_s_w
+                )
+                Yhat_int = F.conv2d(X_sub, psf_t, bias=None, stride=(ratio, ratio), padding=0, groups=1).view(
+                    patch_bs, hs_bands, n_int_lr, n_int_lr
+                )
+                dY = Yhat_int - hsi_tgt
+            else:
+                Yhat = blur_down_patch(X_nchw, psf_t, groups=hs_bands)
+                dY = (
+                    Yhat[:, :, hs_border:-hs_border, hs_border:-hs_border] - hsi_tgt
+                    if hs_border > 0
+                    else Yhat - hsi_tgt
+                )
+
+            loss_spatial = torch.sum(torch.mean(torch.abs(dY), dim=(2, 3))) * spatial_weight
+            loss_spectral = torch.sum(torch.mean(torch.abs(dZ), dim=(1, 2))) * spectral_weight
+            loss = lam_A * loss_spatial + lam_B * loss_spectral
+
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            model.edm.data.clamp_(0.0, 1.0)
+            scheduler.step()
+
+            if show_progress:
+                pbar.set_postfix(loss=f"{float(loss.item()):.4f}")
+
+        del patches_hsi, patches_msi, patches_up, patches_up_flat, patches_msi_flat
+        del patches_hsi_crop, patches_msi_hwc_crop
+        yu_flat = hsi_up[0].permute(1, 2, 0).contiguous().view(-1, hs_bands)
+        z_flat = torch.from_numpy(np.ascontiguousarray(I_MS.reshape(-1, ms_bands))).to(dev)
+    else:
+        # Full-image fallback (for tiny unit-test scenes or explicit `train_mode="full"`)
+        yu_flat = hsi_up[0].permute(1, 2, 0).contiguous().view(-1, hs_bands)
+        z_flat = torch.from_numpy(np.ascontiguousarray(I_MS.reshape(-1, ms_bands))).to(dev)
+        hsi_target = (
+            hsi_t[:, :, hs_border:-hs_border, hs_border:-hs_border] if hs_border > 0 else hsi_t
+        )
+        msi_hwc_target = (
+            z_flat.view(H, W, ms_bands)[ms_border:-ms_border, ms_border:-ms_border, :]
+            if ms_border > 0
+            else z_flat.view(H, W, ms_bands)
+        )
+        blur_down = BlurDown(
+            out_h=h,
+            out_w=w,
+            ratio=ratio,
+            downsample_mode=downsample_mode,
+            sampling_offset=sampling_offset,
+        )
+        for _ in pbar:
+            X_flat = model.forward_flat(yu_flat, z_flat)
+            X_4d = X_flat.transpose(0, 1).contiguous().view(1, hs_bands, H, W)
+            Yhat = blur_down(X_4d, psf_t, groups=hs_bands)
+            Zhat_hwc = F.linear(X_flat, srf_2d, None).view(H, W, ms_bands)
+
+            if hs_border > 0:
+                dY = Yhat[:, :, hs_border:-hs_border, hs_border:-hs_border] - hsi_target
+            else:
+                dY = Yhat - hsi_target
+            if ms_border > 0:
+                dZ = Zhat_hwc[ms_border:-ms_border, ms_border:-ms_border, :] - msi_hwc_target
+            else:
+                dZ = Zhat_hwc - msi_hwc_target
+
+            loss_spatial = torch.sum(torch.mean(torch.abs(dY), dim=(2, 3))) * spatial_weight
+            loss_spectral = torch.sum(torch.mean(torch.abs(dZ), dim=(0, 1))) * spectral_weight
+            loss = lam_A * loss_spatial + lam_B * loss_spectral
+
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            model.edm.data.clamp_(0.0, 1.0)
+            scheduler.step()
+
+            if show_progress:
+                pbar.set_postfix(loss=f"{float(loss.item()):.4f}")
 
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)

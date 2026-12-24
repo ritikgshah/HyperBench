@@ -282,6 +282,7 @@ def run_pipeline(
         dev = torch.device(device)
 
     if dev.type == "cuda":
+        torch.backends.cudnn.benchmark = True
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.synchronize(dev)
@@ -342,7 +343,10 @@ def run_pipeline(
     wrapper = SpectralSRWrapper(band_groups, refine, hs_band=hs_band).to(dev)
 
     all_params = list(msaf.parameters()) + list(wrapper.parameters())
-    optimizer = optim.Adam(all_params, lr=lr_stage2_SPe)
+    try:
+        optimizer = optim.Adam(all_params, lr=lr_stage2_SPe, fused=(dev.type == "cuda"))
+    except Exception:
+        optimizer = optim.Adam(all_params, lr=lr_stage2_SPe)
 
     n_hold = int(niter2_SPe)
     n_decay = int(niter_decay2_SPe)

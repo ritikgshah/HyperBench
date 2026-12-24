@@ -272,6 +272,69 @@ class MLPSkipNet(nn.Module):
             )
         self.last_act = conf.last_act.get_act()
 
+    def precompute_timestep_weights(self, t_one: torch.Tensor) -> list[dict[str, Any]]:
+        """Algebraically fold scalar timestep conditioning into linear weights for frozen eval-mode SDP.
+
+        Since `((x @ W^T + b) * (bias + c)) + c == x @ (W * s^T)^T + (b * s + c)` with `s = bias + c`
+        and `Linear([h; x]) == Linear_h(h) + Linear_x(x)`, folding once per timestep eliminates all
+        per-pixel `torch.cat([h, x])` copies and `x * (bias + c) + c` HBM round-trips identically.
+        """
+        with torch.no_grad():
+            t_emb = timestep_embedding(t_one, self.conf.num_time_emb_channels)
+            cond = self.time_embed(t_emb)
+            folded: list[dict[str, Any]] = []
+            c_in_skip = int(self.conf.num_channels)
+            for i, layer in enumerate(self.layers):
+                w = layer.linear.weight
+                b = layer.linear.bias
+                if layer.use_cond:
+                    c = layer.cond_layers(cond).squeeze(0)
+                    s = layer.condition_bias + c
+                    w_eff = w * s[:, None]
+                    b_eff = (b * s + c) if b is not None else c
+                else:
+                    w_eff = w
+                    b_eff = b
+                is_skip = i in self.conf.skip_layers
+                if is_skip:
+                    hid_dim = int(w_eff.shape[1]) - c_in_skip
+                    w_h = w_eff[:, :hid_dim].contiguous()
+                    w_x = w_eff[:, hid_dim:].contiguous()
+                else:
+                    w_h = w_eff.contiguous()
+                    w_x = None
+                ln_w = layer.norm.weight if isinstance(layer.norm, nn.LayerNorm) else None
+                ln_b = layer.norm.bias if isinstance(layer.norm, nn.LayerNorm) else None
+                ln_eps = float(layer.norm.eps) if isinstance(layer.norm, nn.LayerNorm) else 1e-5
+                folded.append(
+                    {
+                        "is_skip": is_skip,
+                        "w_h": w_h,
+                        "w_x": w_x,
+                        "b": b_eff.contiguous() if b_eff is not None else None,
+                        "ln_w": ln_w,
+                        "ln_b": ln_b,
+                        "ln_eps": ln_eps,
+                        "use_silu": isinstance(layer.act, nn.SiLU),
+                    }
+                )
+            return folded
+
+    @staticmethod
+    def forward_folded(x: torch.Tensor, folded: list[dict[str, Any]]) -> torch.Tensor:
+        """Exact frozen-eval forward pass using pre-folded per-timestep weights (zero torch.cat)."""
+        h = x
+        for spec in folded:
+            if spec["is_skip"]:
+                h = F.linear(h, spec["w_h"], spec["b"]) + F.linear(x, spec["w_x"], None)
+            else:
+                h = F.linear(h, spec["w_h"], spec["b"])
+            if spec["ln_w"] is not None:
+                h = F.layer_norm(h, (h.shape[-1],), spec["ln_w"], spec["ln_b"], spec["ln_eps"])
+            if spec["use_silu"]:
+                h = F.silu(h)
+        return h
+
     def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         t_emb = timestep_embedding(t, self.conf.num_time_emb_channels)
         cond = self.time_embed(t_emb)
@@ -465,7 +528,17 @@ def train_sdm(
         cfg.hidden,
         cfg.timesteps,
     ).to(device)
-    opt = torch.optim.Adam(net.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+    try:
+        opt = torch.optim.Adam(
+            net.parameters(),
+            lr=cfg.lr,
+            weight_decay=cfg.weight_decay,
+            fused=(device.type == "cuda"),
+        )
+    except Exception:
+        opt = torch.optim.Adam(net.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt,
         lambda i: 0.001 * max(1000.0 - i / 10.0, 1.0),
@@ -510,6 +583,75 @@ def train_sdm(
     return net
 
 
+def _sdp_folded_5layer_eager(
+    xt: torch.Tensor,
+    w0: torch.Tensor,
+    b0: torch.Tensor,
+    ln0_w: torch.Tensor,
+    ln0_b: torch.Tensor,
+    w1_h: torch.Tensor,
+    w1_x: torch.Tensor,
+    b1: torch.Tensor,
+    ln1_w: torch.Tensor,
+    ln1_b: torch.Tensor,
+    w2_h: torch.Tensor,
+    w2_x: torch.Tensor,
+    b2: torch.Tensor,
+    ln2_w: torch.Tensor,
+    ln2_b: torch.Tensor,
+    w3_h: torch.Tensor,
+    w3_x: torch.Tensor,
+    b3: torch.Tensor,
+    ln3_w: torch.Tensor,
+    ln3_b: torch.Tensor,
+    w4_h: torch.Tensor,
+    w4_x: torch.Tensor,
+    b4: torch.Tensor,
+) -> torch.Tensor:
+    """Pure-tensor 5-layer folded MLPSkipNet forward (Triton-fusable via torch.compile)."""
+    d0 = (w0.shape[0],)
+    h = F.silu(F.layer_norm(F.linear(xt, w0, b0), d0, ln0_w, ln0_b, 1e-5))
+    h = F.silu(F.layer_norm(F.linear(h, w1_h, b1) + F.linear(xt, w1_x, None), d0, ln1_w, ln1_b, 1e-5))
+    h = F.silu(F.layer_norm(F.linear(h, w2_h, b2) + F.linear(xt, w2_x, None), d0, ln2_w, ln2_b, 1e-5))
+    h = F.silu(F.layer_norm(F.linear(h, w3_h, b3) + F.linear(xt, w3_x, None), d0, ln3_w, ln3_b, 1e-5))
+    return F.linear(h, w4_h, b4) + F.linear(xt, w4_x, None)
+
+
+_SDP_COMPILED_5LAYER: Any = None
+
+
+def _get_sdp_5layer_fn(use_compile: bool):
+    global _SDP_COMPILED_5LAYER
+    if not use_compile:
+        return _sdp_folded_5layer_eager
+    if _SDP_COMPILED_5LAYER is None:
+        try:
+            _SDP_COMPILED_5LAYER = torch.compile(_sdp_folded_5layer_eager)
+        except Exception:
+            _SDP_COMPILED_5LAYER = _sdp_folded_5layer_eager
+    return _SDP_COMPILED_5LAYER
+
+
+def _pack_5layer_args(folded: list[dict[str, Any]]) -> Optional[tuple[torch.Tensor, ...]]:
+    if len(folded) != 5:
+        return None
+    if not (
+        (not folded[0]["is_skip"])
+        and all(folded[i]["is_skip"] for i in (1, 2, 3, 4))
+        and all(folded[i]["ln_w"] is not None and folded[i]["use_silu"] for i in (0, 1, 2, 3))
+        and folded[4]["ln_w"] is None
+        and (not folded[4]["use_silu"])
+    ):
+        return None
+    return (
+        folded[0]["w_h"], folded[0]["b"], folded[0]["ln_w"], folded[0]["ln_b"],
+        folded[1]["w_h"], folded[1]["w_x"], folded[1]["b"], folded[1]["ln_w"], folded[1]["ln_b"],
+        folded[2]["w_h"], folded[2]["w_x"], folded[2]["b"], folded[2]["ln_w"], folded[2]["ln_b"],
+        folded[3]["w_h"], folded[3]["w_x"], folded[3]["b"], folded[3]["ln_w"], folded[3]["ln_b"],
+        folded[4]["w_h"], folded[4]["w_x"], folded[4]["b"],
+    )
+
+
 def reconstruct_hsi(
     sdm: SpecDiffusionNet,
     hsi_lr: torch.Tensor,
@@ -534,12 +676,18 @@ def reconstruct_hsi(
     H, W = int(msi_hr.shape[1]), int(msi_hr.shape[2])
     n_pixels = H * W
 
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+
     # Match official `SDP.py` Target.__init__ (`torch.ones`) + `EMA(model, 0.9)`
     img = torch.ones(1, C_hs, H, W, device=device, requires_grad=True)
     img_ema = img.detach().clone()
     ema_d = float(ema_decay)
     ema_a = 1.0 - ema_d
-    opt = torch.optim.Adam([img], lr=lr, weight_decay=1e-6)
+    try:
+        opt = torch.optim.Adam([img], lr=lr, weight_decay=1e-6, fused=(device.type == "cuda"))
+    except Exception:
+        opt = torch.optim.Adam([img], lr=lr, weight_decay=1e-6)
     blur = BlurDown(
         out_h=H_lr,
         out_w=W_lr,
@@ -564,26 +712,40 @@ def reconstruct_hsi(
     sqrt_ac = sdm.diff.sqrt_alphas_cumprod.to(device).float()
     sqrt_omac = sdm.diff.sqrt_one_minus_alphas_cumprod.to(device).float()
     all_timesteps = torch.arange(sdm.timesteps, device=device, dtype=torch.long)
+    use_compile_5 = device.type == "cuda"
+    fn_5layer = _get_sdp_5layer_fn(use_compile_5)
+
+    def _run_denoise(xt_in: torch.Tensor, folded: list[dict[str, Any]], packed: Optional[tuple[torch.Tensor, ...]]) -> torch.Tensor:
+        nonlocal fn_5layer
+        if packed is not None:
+            try:
+                return fn_5layer(xt_in, *packed)
+            except Exception:
+                fn_5layer = _sdp_folded_5layer_eager
+                return fn_5layer(xt_in, *packed)
+        return MLPSkipNet.forward_folded(xt_in, folded)
 
     for step_idx in iterator:
         t_idx = sdm.timesteps - 1 - step_idx
-        # Uniform scalar timestep tensor (1,) broadcasts identically across all H*W pixels
         t_one = all_timesteps[t_idx : t_idx + 1]
         s1 = sqrt_ac[t_idx]
         s2 = sqrt_omac[t_idx]
 
+        # Fold timestep conditioning into linear weights ONCE per timestep (shared across inner_K steps)
+        folded = sdm.net.precompute_timestep_weights(t_one)
+        packed = _pack_5layer_args(folded)
+
         loss_acc = 0.0
         for _ in range(inner_K):
             opt.zero_grad(set_to_none=True)
-            x = img.clamp(0.0, 1.0)
 
             if pixel_chunk_size and n_pixels > pixel_chunk_size:
                 # Exact gradient accumulation across pixel chunks for large scenes (e.g. Pavia Center)
-                fid_loss = data_fidelity(x)
+                fid_loss = data_fidelity(img)
                 fid_loss.backward()
                 total_loss_val = float(fid_loss.item()) if show_progress else 0.0
 
-                spec_detached = x.detach().view(C_hs, n_pixels).transpose(0, 1)
+                spec_detached = img.detach().view(C_hs, n_pixels).transpose(0, 1)
                 grad_spec = torch.empty_like(spec_detached)
 
                 for p0 in range(0, n_pixels, pixel_chunk_size):
@@ -591,18 +753,16 @@ def reconstruct_hsi(
                     chunk = spec_detached[p0:p1].detach().requires_grad_(True)
                     noise_c = torch.randn_like(chunk)
                     xt_c = s1 * chunk + s2 * noise_c
-                    eps_c = sdm.diff.denoise_fn(xt_c, t_one)
+                    eps_c = _run_denoise(xt_c, folded, packed)
                     diff_loss_c = gamma * F.mse_loss(eps_c, noise_c, reduction="sum")
                     (g_c,) = torch.autograd.grad(diff_loss_c, chunk)
                     grad_spec[p0:p1] = g_c
                     if show_progress:
                         total_loss_val += float(diff_loss_c.item())
 
-                # Chain rule through x = img.clamp(0, 1): derivative is 1 inside (0, 1) and 0 at clamped bounds
                 grad_x = grad_spec.transpose(0, 1).view(1, C_hs, H, W)
-                clamp_mask = ((img >= 0.0) & (img <= 1.0)).float()
                 assert img.grad is not None
-                img.grad.add_(grad_x * clamp_mask)
+                img.grad.add_(grad_x)
                 opt.step()
                 img.data.clamp_(0.0, 1.0)
                 with torch.no_grad():
@@ -610,11 +770,11 @@ def reconstruct_hsi(
                 if show_progress:
                     loss_acc += total_loss_val
             else:
-                spec = x.view(C_hs, n_pixels).transpose(0, 1)
+                spec = img.view(C_hs, n_pixels).transpose(0, 1)
                 noise = torch.randn_like(spec)
                 xt = s1 * spec + s2 * noise
-                eps = sdm.diff.denoise_fn(xt, t_one)
-                loss = data_fidelity(x) + gamma * F.mse_loss(eps, noise, reduction="sum")
+                eps = _run_denoise(xt, folded, packed)
+                loss = data_fidelity(img) + gamma * F.mse_loss(eps, noise, reduction="sum")
                 loss.backward()
                 opt.step()
                 img.data.clamp_(0.0, 1.0)
