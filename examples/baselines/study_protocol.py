@@ -231,7 +231,7 @@ def estimate_job_l4_seconds(scene_name: str, method_name: str, num_cases: int) -
 def build_all_phase1_jobs(
     *,
     drive_root: Union[str, Path],
-    include_diag_suite: bool = True,
+    include_diag_suite: bool = False,
     scenes: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Construct the complete list of independent `(suite, scene, method)` GPU jobs."""
@@ -312,12 +312,111 @@ def build_all_phase1_jobs(
     return jobs
 
 
+CANONICAL_SCENE_RUN_ORDER: List[str] = [
+    "pavia_university",
+    "botswana",
+    "ksc",
+    "dc_mall",
+    "pavia_center",
+]
+
+
+def plan_method_shards(
+    jobs: Sequence[Dict[str, Any]],
+    shards_dir: Optional[Union[str, Path]] = None,
+    method_order: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Group benchmark jobs into 1 clean shard per method (all 5 HSI scenes inside each shard).
+
+    With the 6 study methods (`SpectraLift`, `SpectraMorph`, `SSSR`, `C2FF`, `MIAE`, `SDP`)
+    and 5 HSI scenes (`main_v02`), this yields 6 shards of 5 jobs / 290 cases each
+    (`1,740` total reconstructions), ordered fast-to-large within each method shard.
+    """
+    order = list(method_order) if method_order is not None else list(ALL_6_METHODS)
+    by_method: Dict[str, List[Dict[str, Any]]] = {m: [] for m in order}
+    for job in jobs:
+        m = str(job["method_name"])
+        by_method.setdefault(m, []).append(job)
+
+    scene_rank = {s: idx for idx, s in enumerate(CANONICAL_SCENE_RUN_ORDER)}
+    shards: List[Dict[str, Any]] = []
+    ordered_methods = [m for m in order if by_method.get(m)] + [
+        m for m in by_method if m not in order and by_method.get(m)
+    ]
+    num_shards = len(ordered_methods)
+
+    for idx, method_name in enumerate(ordered_methods, start=1):
+        m_jobs = list(by_method[method_name])
+        m_jobs.sort(
+            key=lambda j: (
+                0 if j["suite_name"] == "main_v02" else 1,
+                scene_rank.get(j["scene_name"], 99),
+                j["job_id"],
+            )
+        )
+        est_sec = round(sum(float(j["est_l4_seconds"]) for j in m_jobs), 1)
+        tot_cases = sum(int(j["expected_cases"]) for j in m_jobs)
+        shards.append(
+            {
+                "shard_id": idx,
+                "num_shards": num_shards,
+                "shard_name": f"Shard {idx:02d} — {method_name}",
+                "method_name": method_name,
+                "est_total_l4_seconds": est_sec,
+                "est_total_l4_hours": round(est_sec / 3600.0, 2),
+                "total_expected_cases": tot_cases,
+                "jobs": m_jobs,
+            }
+        )
+
+    if shards_dir is not None:
+        out_dir = Path(shards_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for old_f in out_dir.glob("shard_*.json"):
+            old_f.unlink()
+        for s in shards:
+            sid = s["shard_id"]
+            (out_dir / f"shard_{sid:02d}.json").write_text(
+                json.dumps(s, indent=2),
+                encoding="utf-8",
+            )
+        summary = {
+            "sharding_strategy": "one_method_per_shard",
+            "num_shards": num_shards,
+            "total_jobs": len(jobs),
+            "total_cases": sum(s["total_expected_cases"] for s in shards),
+            "est_total_l4_hours": round(
+                sum(s["est_total_l4_seconds"] for s in shards) / 3600.0, 2
+            ),
+            "shards_overview": [
+                {
+                    "shard_id": s["shard_id"],
+                    "method_name": s["method_name"],
+                    "num_jobs": len(s["jobs"]),
+                    "total_expected_cases": s["total_expected_cases"],
+                    "est_total_l4_hours": s["est_total_l4_hours"],
+                    "job_ids": [j["job_id"] for j in s["jobs"]],
+                }
+                for s in shards
+            ],
+        }
+        (out_dir / "shards_overview.json").write_text(
+            json.dumps(summary, indent=2),
+            encoding="utf-8",
+        )
+
+    return shards
+
+
 def plan_gpu_shards(
     jobs: Sequence[Dict[str, Any]],
-    num_shards: int = 4,
+    num_shards: int = 6,
     shards_dir: Optional[Union[str, Path]] = None,
+    strategy: str = "by_method",
 ) -> List[Dict[str, Any]]:
-    """Assign jobs across `num_shards` solo-L4 shards via Longest-Processing-Time (LPT)."""
+    """Plan GPU execution shards (`by_method` default: 1 complete method per shard; or `lpt`)."""
+    if str(strategy).strip().lower() == "by_method":
+        return plan_method_shards(jobs, shards_dir=shards_dir)
     if num_shards < 1:
         raise ValueError("num_shards must be >= 1")
 
@@ -389,6 +488,7 @@ def plan_gpu_shards(
 __all__ = [
     "ALL_10_PSFS",
     "ALL_6_METHODS",
+    "CANONICAL_SCENE_RUN_ORDER",
     "PSF_DEPENDENT_METHODS",
     "SCENES_REGISTRY",
     "asdict",
@@ -398,4 +498,5 @@ __all__ = [
     "estimate_job_l4_seconds",
     "main_v02_degradation_specs",
     "plan_gpu_shards",
+    "plan_method_shards",
 ]

@@ -768,7 +768,7 @@ def run_full_cpu_scoring_and_plotting(
     tables_dir = results_dir / "tables"
     figures_dir = hb_root / "figures"
 
-    jobs = build_all_phase1_jobs(drive_root=drive_root, include_diag_suite=True)
+    jobs = build_all_phase1_jobs(drive_root=drive_root, include_diag_suite=False)
     main_rows: List[Dict[str, Any]] = []
     diag_rows: List[Dict[str, Any]] = []
 
@@ -788,7 +788,8 @@ def run_full_cpu_scoring_and_plotting(
             diag_rows.extend(rows)
 
     write_consolidated_csv(main_rows, results_dir / "hyperbench_v02_main_all_runs.csv")
-    write_consolidated_csv(diag_rows, results_dir / "hyperbench_v02_diag_optics_mismatch_runs.csv")
+    if diag_rows:
+        write_consolidated_csv(diag_rows, results_dir / "hyperbench_v02_diag_optics_mismatch_runs.csv")
     write_tgrs_phase2_summary(
         main_rows,
         results_dir / "tgrs_phase2_unsupervised_5scenes_test_split_summary.csv",
@@ -883,7 +884,7 @@ def run_full_cpu_scoring_and_plotting(
         "scored_main_rows": len(main_rows),
         "scored_diag_rows": len(diag_rows),
         "expected_main_rows": 1740,
-        "expected_diag_rows": 80,
+        "expected_diag_rows": 0,
         "results_dir": str(results_dir),
         "tables_dir": str(tables_dir),
         "figures_dir": str(figures_dir),

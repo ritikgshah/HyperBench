@@ -136,6 +136,37 @@ def compute_flops_miae(model: "AENet", inputs: tuple[torch.Tensor, torch.Tensor]
     return int(2 * macs), int(macs)
 
 
+def _reflect_pad_2d(
+    x: torch.Tensor,
+    pad_left: int,
+    pad_right: int,
+    pad_top: int,
+    pad_bottom: int,
+) -> torch.Tensor:
+    """Exact reflect padding via border-slice flip + cat (avoids CUDA reflection_pad2d atomicAdd backward)."""
+    _, _, h_in, w_in = x.shape
+    if not (max(pad_top, pad_bottom) < h_in and max(pad_left, pad_right) < w_in):
+        return F.pad(x, (pad_left, pad_right, pad_top, pad_bottom), mode="replicate")
+    out = x
+    if pad_top > 0 or pad_bottom > 0:
+        parts_h = []
+        if pad_top > 0:
+            parts_h.append(torch.flip(out[:, :, 1 : pad_top + 1, :], dims=(2,)))
+        parts_h.append(out)
+        if pad_bottom > 0:
+            parts_h.append(torch.flip(out[:, :, h_in - 1 - pad_bottom : h_in - 1, :], dims=(2,)))
+        out = torch.cat(parts_h, dim=2)
+    if pad_left > 0 or pad_right > 0:
+        parts_w = []
+        if pad_left > 0:
+            parts_w.append(torch.flip(out[:, :, :, 1 : pad_left + 1], dims=(3,)))
+        parts_w.append(out)
+        if pad_right > 0:
+            parts_w.append(torch.flip(out[:, :, :, w_in - 1 - pad_right : w_in - 1], dims=(3,)))
+        out = torch.cat(parts_w, dim=3)
+    return out
+
+
 class BlurDown:
     """Spatial degradation operator used inside MIAE's self-supervised loss."""
 
@@ -157,59 +188,59 @@ class BlurDown:
         )
 
     def __call__(self, input_tensor: torch.Tensor, psf_conv: torch.Tensor, groups: int) -> torch.Tensor:
-        if psf_conv.shape[0] == 1:
-            psf_conv = psf_conv.repeat(groups, 1, 1, 1)
-
+        shared_psf = int(psf_conv.shape[0]) == 1
         kh, kw = int(psf_conv.shape[-2]), int(psf_conv.shape[-1])
+        b_sz, c_in, h_in, w_in = input_tensor.shape
 
         if self.downsample_mode == "area":
             pad_h = (kh - 1) // 2
             pad_w = (kw - 1) // 2
-            blurred = F.conv2d(
-                input_tensor,
-                psf_conv,
-                stride=1,
-                padding=(pad_h, pad_w),
-                groups=groups,
-            )
+            if shared_psf:
+                x_bc = input_tensor.contiguous().view(b_sz * c_in, 1, h_in, w_in)
+                blurred = F.conv2d(x_bc, psf_conv, stride=1, padding=(pad_h, pad_w), groups=1)
+                blurred = blurred.view(b_sz, c_in, h_in, w_in)
+            else:
+                blurred = F.conv2d(
+                    input_tensor,
+                    psf_conv,
+                    stride=1,
+                    padding=(pad_h, pad_w),
+                    groups=groups,
+                )
             return F.interpolate(blurred, size=(self.out_h, self.out_w), mode="bilinear")
 
         # HyperBench v0.2 physical system-PSF forward model:
-        # symmetric/reflect padding + true flipped-kernel strided convolution at sampling_offset.
-        # Mathematically bit-for-bit identical to stride=1 conv followed by [:, :, off::r, off::r],
-        # while avoiding (r^2 - 1)/r^2 discarded full-resolution depthwise convolutions (64x faster at r=8).
+        # zero-atomic slice-flip reflect padding + batched groups=1 strided convolution when PSF is shared.
         pad_top = kh // 2
         pad_bottom = kh - 1 - pad_top
         pad_left = kw // 2
         pad_right = kw - 1 - pad_left
 
-        _, _, h_in, w_in = input_tensor.shape
-        if max(pad_top, pad_bottom) < h_in and max(pad_left, pad_right) < w_in:
-            pad_mode = "reflect"
-        else:
-            pad_mode = "replicate"
-
+        x_work = (
+            input_tensor.contiguous().view(b_sz * c_in, 1, h_in, w_in)
+            if shared_psf
+            else input_tensor
+        )
         if pad_top > 0 or pad_bottom > 0 or pad_left > 0 or pad_right > 0:
-            padded = F.pad(
-                input_tensor,
-                (pad_left, pad_right, pad_top, pad_bottom),
-                mode=pad_mode,
-            )
+            padded = _reflect_pad_2d(x_work, pad_left, pad_right, pad_top, pad_bottom)
         else:
-            padded = input_tensor
+            padded = x_work
 
         r = self.ratio
         off = self.sampling_offset
         n_rows = min(self.out_h, max(0, (h_in - off + r - 1) // r))
         n_cols = min(self.out_w, max(0, (w_in - off + r - 1) // r))
+        conv_groups = 1 if shared_psf else groups
         if n_rows <= 0 or n_cols <= 0:
-            blurred = F.conv2d(padded, psf_conv, stride=1, padding=0, groups=groups)
-            return blurred[:, :, off : off + self.out_h * r : r, off : off + self.out_w * r : r]
+            blurred = F.conv2d(padded, psf_conv, stride=1, padding=0, groups=conv_groups)
+            out = blurred[:, :, off : off + self.out_h * r : r, off : off + self.out_w * r : r]
+            return out.view(b_sz, c_in, out.shape[-2], out.shape[-1]) if shared_psf else out
 
         end_h = off + (n_rows - 1) * r + kh
         end_w = off + (n_cols - 1) * r + kw
         cropped = padded[:, :, off:end_h, off:end_w]
-        return F.conv2d(cropped, psf_conv, bias=None, stride=(r, r), padding=0, groups=groups)
+        out = F.conv2d(cropped, psf_conv, bias=None, stride=(r, r), padding=0, groups=conv_groups)
+        return out.view(b_sz, c_in, out.shape[-2], out.shape[-1]) if shared_psf else out
 
 
 class AENet(nn.Module):
@@ -228,29 +259,29 @@ class AENet(nn.Module):
 
         self.Y_net = nn.Sequential(
             nn.Conv2d(self.hs_bands, self.edm_num, (1, 1)),
-            nn.LeakyReLU(0.2),
+            nn.LeakyReLU(0.2, inplace=True),
             nn.Conv2d(self.edm_num, self.edm_num, (1, 1)),
-            nn.LeakyReLU(0.2),
+            nn.LeakyReLU(0.2, inplace=True),
         )
         self.Z_net = nn.Sequential(
             nn.Conv2d(self.ms_bands, self.edm_num, (1, 1)),
-            nn.LeakyReLU(0.2),
+            nn.LeakyReLU(0.2, inplace=True),
         )
         self.S0_net = nn.Sequential(
             nn.Conv2d(2 * self.edm_num, self.edm_num, (1, 1)),
-            nn.LeakyReLU(0.2),
+            nn.LeakyReLU(0.2, inplace=True),
         )
         for _ in range(0, self.stage - 1):
             self.module_list.append(
                 nn.Sequential(
                     nn.Conv2d(self.edm_num, self.edm_num, (1, 1)),
-                    nn.LeakyReLU(0.2),
+                    nn.LeakyReLU(0.2, inplace=True),
                 )
             )
             self.module_list.append(
                 nn.Sequential(
                     nn.Conv2d(3 * self.edm_num, self.edm_num, (1, 1)),
-                    nn.LeakyReLU(0.2),
+                    nn.LeakyReLU(0.2, inplace=True),
                 )
             )
         self._init_weights(self)
@@ -266,6 +297,38 @@ class AENet(nn.Module):
             S = self.module_list[2 * k - 1](S)
         S = torch.clamp(S, 0.0, 1.0)
         X = F.conv2d(S, self.edm, None)
+        return torch.clamp(X, 0.0, 1.0)
+
+    def forward_flat(self, yu_flat: torch.Tensor, z_flat: torch.Tensor) -> torch.Tensor:
+        """Exact [H*W, C] equivalent of forward(Yu, Z) using cuBLAS F.linear with zero torch.cat copies."""
+        e = self.edm_num
+        y_c0, y_c1 = self.Y_net[0], self.Y_net[2]
+        Y1 = F.leaky_relu(F.linear(yu_flat, y_c0.weight[:, :, 0, 0], y_c0.bias), 0.2, inplace=True)
+        Y1 = F.leaky_relu(F.linear(Y1, y_c1.weight[:, :, 0, 0], y_c1.bias), 0.2, inplace=True)
+
+        z_c0 = self.Z_net[0]
+        Z1 = F.leaky_relu(F.linear(z_flat, z_c0.weight[:, :, 0, 0], z_c0.bias), 0.2, inplace=True)
+
+        s0_c = self.S0_net[0]
+        w_s0 = s0_c.weight[:, :, 0, 0]
+        S = F.linear(Y1, w_s0[:, :e], s0_c.bias) + F.linear(Z1, w_s0[:, e:], None)
+        S = F.leaky_relu(S, 0.2, inplace=True)
+
+        for k in range(0, self.stage - 1):
+            c_a = self.module_list[2 * k - 2][0]
+            S = F.leaky_relu(F.linear(S, c_a.weight[:, :, 0, 0], c_a.bias), 0.2, inplace=True)
+
+            c_b = self.module_list[2 * k - 1][0]
+            w_b = c_b.weight[:, :, 0, 0]
+            S = (
+                F.linear(S, w_b[:, :e], c_b.bias)
+                + F.linear(Y1, w_b[:, e : 2 * e], None)
+                + F.linear(Z1, w_b[:, 2 * e :], None)
+            )
+            S = F.leaky_relu(S, 0.2, inplace=True)
+
+        S = torch.clamp(S, 0.0, 1.0)
+        X = F.linear(S, self.edm[:, :, 0, 0], None)
         return torch.clamp(X, 0.0, 1.0)
 
     @staticmethod
@@ -315,8 +378,13 @@ def run_pipeline(
         dev = torch.device(device)
 
     if dev.type == "cuda":
+        gc.collect()
+        torch.cuda.empty_cache()
         torch.cuda.synchronize(dev)
         torch.cuda.reset_peak_memory_stats(dev)
+        baseline_mem_mb = float(torch.cuda.memory_allocated(dev)) / (1024.0**2)
+    else:
+        baseline_mem_mb = float("nan")
 
     I_HS = np.asarray(LR_HSI, dtype=np.float32)
     I_MS = np.asarray(HR_MSI, dtype=np.float32)
@@ -337,11 +405,14 @@ def run_pipeline(
     msi_t = torch.from_numpy(np.ascontiguousarray(np.transpose(I_MS, (2, 0, 1))[None, ...])).to(dev)
     hsi_up = F.interpolate(hsi_t, size=(H, W), mode="bilinear", align_corners=False)
 
+    # Pre-transpose constant HR inputs once for zero-cat cuBLAS F.linear training
+    yu_flat = hsi_up[0].permute(1, 2, 0).contiguous().view(-1, hs_bands)
+    z_flat = torch.from_numpy(np.ascontiguousarray(I_MS.reshape(-1, ms_bands))).to(dev)
+    srf_2d = torch.from_numpy(np.ascontiguousarray(srf_arr)).to(dev)
+
     # Flip kernel in system mode so F.conv2d performs true mathematical 2D convolution
     psf_for_conv = psf_arr[::-1, ::-1].copy() if downsample_mode != "area" else psf_arr.copy()
     psf_t = torch.from_numpy(psf_for_conv[None, None, ...]).to(dev)
-    psf_hs = psf_t.repeat(hs_bands, 1, 1, 1)
-    srf_t = torch.from_numpy(np.ascontiguousarray(srf_arr[:, :, None, None])).to(dev)
 
     model = AENet(hs_bands=hs_bands, ms_bands=ms_bands, edm_num=resolved_edm, stage=stage).to(dev)
     optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=lam_C)
@@ -355,6 +426,15 @@ def run_pipeline(
     max_safe_border = max(0, (min(h, w) - 1) // 2)
     hs_border = min(raw_hs_border, max_safe_border)
     ms_border = hs_border * ratio
+
+    hsi_target = (
+        hsi_t[:, :, hs_border:-hs_border, hs_border:-hs_border] if hs_border > 0 else hsi_t
+    )
+    msi_hwc_target = (
+        z_flat.view(H, W, ms_bands)[ms_border:-ms_border, ms_border:-ms_border, :]
+        if ms_border > 0
+        else z_flat.view(H, W, ms_bands)
+    )
 
     blur_down = BlurDown(
         out_h=h,
@@ -372,19 +452,22 @@ def run_pipeline(
     pbar = tqdm(iterator, desc="MIAE Training", ncols=80) if show_progress else iterator
 
     for _ in pbar:
-        X = model(hsi_up, msi_t)
-        Yhat = blur_down(X, psf_hs, groups=hs_bands)
-        Zhat = F.conv2d(X, srf_t, None)
+        X_flat = model.forward_flat(yu_flat, z_flat)
+        X_4d = X_flat.transpose(0, 1).contiguous().view(1, hs_bands, H, W)
+        Yhat = blur_down(X_4d, psf_t, groups=hs_bands)
+        Zhat_hwc = F.linear(X_flat, srf_2d, None).view(H, W, ms_bands)
 
-        dY = Yhat - hsi_t
-        dZ = Zhat - msi_t
         if hs_border > 0:
-            dY = dY[:, :, hs_border:-hs_border, hs_border:-hs_border]
+            dY = Yhat[:, :, hs_border:-hs_border, hs_border:-hs_border] - hsi_target
+        else:
+            dY = Yhat - hsi_target
         if ms_border > 0:
-            dZ = dZ[:, :, ms_border:-ms_border, ms_border:-ms_border]
+            dZ = Zhat_hwc[ms_border:-ms_border, ms_border:-ms_border, :] - msi_hwc_target
+        else:
+            dZ = Zhat_hwc - msi_hwc_target
 
         loss_spatial = torch.sum(torch.mean(torch.abs(dY), dim=(2, 3))) * spatial_weight
-        loss_spectral = torch.sum(torch.mean(torch.abs(dZ), dim=(2, 3))) * spectral_weight
+        loss_spectral = torch.sum(torch.mean(torch.abs(dZ), dim=(0, 1))) * spectral_weight
         loss = lam_A * loss_spatial + lam_B * loss_spectral
 
         optimizer.zero_grad(set_to_none=True)
@@ -406,12 +489,12 @@ def run_pipeline(
 
     with torch.no_grad():
         # Warm-up once before timing inference
-        _ = model(hsi_up, msi_t)
+        _ = model.forward_flat(yu_flat, z_flat)
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
 
         t_inf_start = time.perf_counter()
-        X_pred = model(hsi_up, msi_t)
+        X_pred_flat = model.forward_flat(yu_flat, z_flat)
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
         inference_time = time.perf_counter() - t_inf_start
@@ -422,7 +505,7 @@ def run_pipeline(
         else float("nan")
     )
 
-    SR_image = np.transpose(X_pred[0].detach().cpu().numpy(), (1, 2, 0))
+    SR_image = X_pred_flat.view(H, W, hs_bands).detach().cpu().numpy()
     SR_image = np.clip(SR_image, 0.0, 1.0).astype(np.float32)
 
     stats: dict[str, Any] = {
@@ -435,14 +518,16 @@ def run_pipeline(
         "num_parameters": int(num_params),
         "flops": int(flops),
         "macs": int(macs),
+        "gpu_baseline_memory_mb": float(baseline_mem_mb),
         "gpu_memory_mb": float(peak_mem_mb),
         "gpu_peak_memory_mb": float(peak_mem_mb),
     }
 
-    del model, optimizer, scheduler, hsi_t, msi_t, hsi_up, psf_t, psf_hs, srf_t, X_pred
+    del model, optimizer, scheduler, hsi_t, msi_t, hsi_up, yu_flat, z_flat, srf_2d, psf_t, X_pred_flat
     gc.collect()
     if dev.type == "cuda":
         torch.cuda.empty_cache()
+        torch.cuda.synchronize(dev)
 
     return SR_image, stats
 

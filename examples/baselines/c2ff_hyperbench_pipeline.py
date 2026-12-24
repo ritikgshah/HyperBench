@@ -282,8 +282,13 @@ def run_pipeline(
         dev = torch.device(device)
 
     if dev.type == "cuda":
+        gc.collect()
+        torch.cuda.empty_cache()
         torch.cuda.synchronize(dev)
         torch.cuda.reset_peak_memory_stats(dev)
+        baseline_mem_mb = float(torch.cuda.memory_allocated(dev)) / (1024.0**2)
+    else:
+        baseline_mem_mb = float("nan")
 
     lr_hsi_np = np.asarray(LR_HSI, dtype=np.float32)
     hr_msi_np = np.asarray(HR_MSI, dtype=np.float32)
@@ -408,6 +413,7 @@ def run_pipeline(
         "total_training_parameters": int(total_train_params),
         "flops": int(flops),
         "macs": int(macs),
+        "gpu_baseline_memory_mb": float(baseline_mem_mb),
         "gpu_memory_mb": float(peak_mem_mb),
         "gpu_peak_memory_mb": float(peak_mem_mb),
     }
@@ -417,6 +423,7 @@ def run_pipeline(
     gc.collect()
     if dev.type == "cuda":
         torch.cuda.empty_cache()
+        torch.cuda.synchronize(dev)
 
     return SR_image, stats
 

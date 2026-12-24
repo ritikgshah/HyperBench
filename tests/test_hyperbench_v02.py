@@ -567,34 +567,76 @@ def test_official_method_fidelity_contracts():
         downsample_ratio=32,
     ) == pytest.approx((1e-4, 5e-3))
 
-    # 4. Strided BlurDown in MIAE & SDP is bit-for-bit identical to stride=1 conv + off::ratio decimation
+    # 4. Strided batched groups=1 + zero-atomic reflect BlurDown in MIAE & SDP matches reference forward & backward
     import torch.nn.functional as F
-    from baselines.miae_hyperbench_pipeline import BlurDown as MIAEBlurDown
+    from baselines.miae_hyperbench_pipeline import AENet, BlurDown as MIAEBlurDown
     from baselines.sdp_hyperbench_pipeline import BlurDown as SDPBlurDown
 
     for r_val, kh in ((4, 19), (8, 23), (16, 31)):
-        x_hr = torch.randn(1, 6, 32, 32, requires_grad=True)
-        x_ref = x_hr.detach().clone().requires_grad_(True)
-        psf_w = torch.softmax(torch.randn(6, 1, kh, kh).view(6, -1), dim=-1).view(6, 1, kh, kh)
-        off = r_val // 2
-        pad_t = kh // 2
-        pad_b = kh - 1 - pad_t
-        padded_ref = F.pad(x_ref, (pad_t, pad_b, pad_t, pad_b), mode="reflect")
-        y_ref = F.conv2d(padded_ref, psf_w, stride=1, padding=0, groups=6)[
-            :, :, off : off + (32 // r_val) * r_val : r_val, off : off + (32 // r_val) * r_val : r_val
-        ]
-        y_miae = MIAEBlurDown(32 // r_val, 32 // r_val, r_val, downsample_mode="system", sampling_offset=off)(
-            x_hr, psf_w, 6
-        )
-        y_sdp = SDPBlurDown(32 // r_val, 32 // r_val, r_val, downsample_mode="system", sampling_offset=off)(
-            x_hr, psf_w, 6
-        )
-        assert torch.allclose(y_miae, y_ref, atol=1e-6, rtol=1e-5)
-        assert torch.allclose(y_sdp, y_ref, atol=1e-6, rtol=1e-5)
-        y_ref.sum().backward()
-        y_miae.sum().backward()
-        assert x_hr.grad is not None and x_ref.grad is not None
-        assert torch.allclose(x_hr.grad, x_ref.grad, atol=1e-6, rtol=1e-5)
+        for shared_k in (True, False):
+            x_hr = torch.randn(1, 6, 32, 32, requires_grad=True)
+            x_sdp = x_hr.detach().clone().requires_grad_(True)
+            x_ref = x_hr.detach().clone().requires_grad_(True)
+            if shared_k:
+                psf_1 = torch.softmax(torch.randn(1, 1, kh, kh).view(1, -1), dim=-1).view(1, 1, kh, kh)
+                psf_ref = psf_1.repeat(6, 1, 1, 1)
+                psf_in = psf_1
+            else:
+                psf_ref = torch.softmax(torch.randn(6, 1, kh, kh).view(6, -1), dim=-1).view(6, 1, kh, kh)
+                psf_in = psf_ref
+            off = r_val // 2
+            pad_t = kh // 2
+            pad_b = kh - 1 - pad_t
+            padded_ref = F.pad(x_ref, (pad_t, pad_b, pad_t, pad_b), mode="reflect")
+            y_ref = F.conv2d(padded_ref, psf_ref, stride=1, padding=0, groups=6)[
+                :, :, off : off + (32 // r_val) * r_val : r_val, off : off + (32 // r_val) * r_val : r_val
+            ]
+            y_miae = MIAEBlurDown(32 // r_val, 32 // r_val, r_val, downsample_mode="system", sampling_offset=off)(
+                x_hr, psf_in, 6
+            )
+            y_sdp = SDPBlurDown(32 // r_val, 32 // r_val, r_val, downsample_mode="system", sampling_offset=off)(
+                x_sdp, psf_in, 6
+            )
+            assert torch.allclose(y_miae, y_ref, atol=1e-6, rtol=1e-5)
+            assert torch.allclose(y_sdp, y_ref, atol=1e-6, rtol=1e-5)
+            y_ref.sum().backward()
+            y_miae.sum().backward()
+            y_sdp.sum().backward()
+            assert x_hr.grad is not None and x_sdp.grad is not None and x_ref.grad is not None
+            assert torch.allclose(x_hr.grad, x_ref.grad, atol=1e-6, rtol=1e-5)
+            assert torch.allclose(x_sdp.grad, x_ref.grad, atol=1e-6, rtol=1e-5)
+
+    # 5. MIAE AENet.forward_flat matches AENet.forward in both outputs and all parameter gradients
+    torch.manual_seed(7)
+    ae_conv = AENet(hs_bands=12, ms_bands=4, edm_num=8, stage=3)
+    ae_flat = AENet(hs_bands=12, ms_bands=4, edm_num=8, stage=3)
+    ae_flat.load_state_dict(ae_conv.state_dict())
+    yu_4d = torch.rand(1, 12, 16, 12)
+    z_4d = torch.rand(1, 4, 16, 12)
+    yu_2d = yu_4d[0].permute(1, 2, 0).contiguous().view(-1, 12)
+    z_2d = z_4d[0].permute(1, 2, 0).contiguous().view(-1, 4)
+    out_conv = ae_conv(yu_4d, z_4d)
+    out_flat = ae_flat.forward_flat(yu_2d, z_2d).transpose(0, 1).contiguous().view(1, 12, 16, 12)
+    assert torch.allclose(out_flat, out_conv, atol=1e-6, rtol=1e-5)
+    loss_w = torch.randn_like(out_conv)
+    (out_conv * loss_w).sum().backward()
+    (out_flat * loss_w).sum().backward()
+    for (n1, p1), (n2, p2) in zip(ae_conv.named_parameters(), ae_flat.named_parameters()):
+        assert n1 == n2 and p1.grad is not None and p2.grad is not None
+        assert torch.allclose(p2.grad, p1.grad, atol=1e-5, rtol=1e-4), f"grad mismatch on {n1}"
+
+    # 6. Method-shard planner builds 6 clean method shards (1 method per shard, 290 cases each = 1,740 total)
+    from baselines.study_protocol import build_all_phase1_jobs, plan_method_shards
+
+    jobs = build_all_phase1_jobs(drive_root="/tmp/hb_check")
+    assert len(jobs) == 30
+    assert all(j["suite_name"] == "main_v02" for j in jobs)
+    m_shards = plan_method_shards(jobs)
+    assert len(m_shards) == 6
+    assert sum(s["total_expected_cases"] for s in m_shards) == 1740
+    for s in m_shards:
+        assert s["total_expected_cases"] == 290
+        assert len({j["method_name"] for j in s["jobs"]}) == 1
 
 
 @pytest.mark.parametrize(

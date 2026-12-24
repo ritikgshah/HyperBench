@@ -346,6 +346,37 @@ class SpecDiffusionNet(nn.Module):
         return self.diff.train_losses(x)
 
 
+def _reflect_pad_2d(
+    x: torch.Tensor,
+    pad_left: int,
+    pad_right: int,
+    pad_top: int,
+    pad_bottom: int,
+) -> torch.Tensor:
+    """Exact reflect padding via border-slice flip + cat (avoids CUDA reflection_pad2d atomicAdd backward)."""
+    _, _, h_in, w_in = x.shape
+    if not (max(pad_top, pad_bottom) < h_in and max(pad_left, pad_right) < w_in):
+        return F.pad(x, (pad_left, pad_right, pad_top, pad_bottom), mode="replicate")
+    out = x
+    if pad_top > 0 or pad_bottom > 0:
+        parts_h = []
+        if pad_top > 0:
+            parts_h.append(torch.flip(out[:, :, 1 : pad_top + 1, :], dims=(2,)))
+        parts_h.append(out)
+        if pad_bottom > 0:
+            parts_h.append(torch.flip(out[:, :, h_in - 1 - pad_bottom : h_in - 1, :], dims=(2,)))
+        out = torch.cat(parts_h, dim=2)
+    if pad_left > 0 or pad_right > 0:
+        parts_w = []
+        if pad_left > 0:
+            parts_w.append(torch.flip(out[:, :, :, 1 : pad_left + 1], dims=(3,)))
+        parts_w.append(out)
+        if pad_right > 0:
+            parts_w.append(torch.flip(out[:, :, :, w_in - 1 - pad_right : w_in - 1], dims=(3,)))
+        out = torch.cat(parts_w, dim=3)
+    return out
+
+
 class BlurDown:
     """Spatial degradation operator for SDP's data-fidelity term."""
 
@@ -365,49 +396,48 @@ class BlurDown:
         self.shift = int(sampling_offset) if sampling_offset is not None else (self.ratio // 2)
 
     def __call__(self, x: torch.Tensor, psf_conv: torch.Tensor, groups: int) -> torch.Tensor:
-        if psf_conv.shape[0] == 1:
-            psf_conv = psf_conv.repeat(groups, 1, 1, 1)
-
+        shared_psf = int(psf_conv.shape[0]) == 1
         kh, kw = int(psf_conv.shape[-2]), int(psf_conv.shape[-1])
         r = self.ratio
-        _, _, h_in, w_in = x.shape
+        b_sz, c_in, h_in, w_in = x.shape
+        x_work = x.contiguous().view(b_sz * c_in, 1, h_in, w_in) if shared_psf else x
+        conv_groups = 1 if shared_psf else groups
+
         if self.downsample_mode == "area":
             pad_h = (kh - 1) // 2
             pad_w = (kw - 1) // 2
-            padded_a = F.pad(x, (pad_w, pad_w, pad_h, pad_h), mode="constant", value=0.0)
+            padded_a = F.pad(x_work, (pad_w, pad_w, pad_h, pad_h), mode="constant", value=0.0)
             sh = r // 2
             n_rows = min(self.out_h, max(0, (h_in - sh + r - 1) // r))
             n_cols = min(self.out_w, max(0, (w_in - sh + r - 1) // r))
             end_h = sh + (n_rows - 1) * r + kh
             end_w = sh + (n_cols - 1) * r + kw
-            return F.conv2d(padded_a[:, :, sh:end_h, sh:end_w], psf_conv, None, (r, r), 0, groups=groups)
+            out = F.conv2d(padded_a[:, :, sh:end_h, sh:end_w], psf_conv, None, (r, r), 0, groups=conv_groups)
+            return out.view(b_sz, c_in, out.shape[-2], out.shape[-1]) if shared_psf else out
 
         pad_top = kh // 2
         pad_bottom = kh - 1 - pad_top
         pad_left = kw // 2
         pad_right = kw - 1 - pad_left
 
-        pad_mode = (
-            "reflect"
-            if (max(pad_top, pad_bottom) < h_in and max(pad_left, pad_right) < w_in)
-            else "replicate"
-        )
         if pad_top > 0 or pad_bottom > 0 or pad_left > 0 or pad_right > 0:
-            padded = F.pad(x, (pad_left, pad_right, pad_top, pad_bottom), mode=pad_mode)
+            padded = _reflect_pad_2d(x_work, pad_left, pad_right, pad_top, pad_bottom)
         else:
-            padded = x
+            padded = x_work
 
         off = self.shift
         n_rows = min(self.out_h, max(0, (h_in - off + r - 1) // r))
         n_cols = min(self.out_w, max(0, (w_in - off + r - 1) // r))
         if n_rows <= 0 or n_cols <= 0:
-            blurred = F.conv2d(padded, psf_conv, None, (1, 1), 0, groups=groups)
-            return blurred[:, :, off : off + self.out_h * r : r, off : off + self.out_w * r : r]
+            blurred = F.conv2d(padded, psf_conv, None, (1, 1), 0, groups=conv_groups)
+            out = blurred[:, :, off : off + self.out_h * r : r, off : off + self.out_w * r : r]
+            return out.view(b_sz, c_in, out.shape[-2], out.shape[-1]) if shared_psf else out
 
         end_h = off + (n_rows - 1) * r + kh
         end_w = off + (n_cols - 1) * r + kw
         cropped = padded[:, :, off:end_h, off:end_w]
-        return F.conv2d(cropped, psf_conv, None, (r, r), 0, groups=groups)
+        out = F.conv2d(cropped, psf_conv, None, (r, r), 0, groups=conv_groups)
+        return out.view(b_sz, c_in, out.shape[-2], out.shape[-1]) if shared_psf else out
 
 
 @dataclass
@@ -447,11 +477,9 @@ def train_sdm(
 
     ema_decay = float(cfg.ema_decay)
     ema_alpha = 1.0 - ema_decay
-    shadow: dict[str, torch.Tensor] = {
-        name: param.detach().clone()
-        for name, param in net.named_parameters()
-        if param.requires_grad
-    }
+    tracked_params = [param for _, param in net.named_parameters() if param.requires_grad]
+    shadow_list = [param.detach().clone() for param in tracked_params]
+    has_foreach = hasattr(torch, "_foreach_mul_") and hasattr(torch, "_foreach_add_")
 
     net.train()
     iterator = trange(cfg.epochs, desc="SDM", dynamic_ncols=True) if show_progress else range(cfg.epochs)
@@ -463,16 +491,18 @@ def train_sdm(
         opt.step()
         sched.step()
         with torch.no_grad():
-            for name, param in net.named_parameters():
-                if name in shadow:
-                    shadow[name].mul_(ema_decay).add_(param.data, alpha=ema_alpha)
+            if has_foreach:
+                torch._foreach_mul_(shadow_list, ema_decay)
+                torch._foreach_add_(shadow_list, [p.data for p in tracked_params], alpha=ema_alpha)
+            else:
+                for sh_t, p in zip(shadow_list, tracked_params):
+                    sh_t.mul_(ema_decay).add_(p.data, alpha=ema_alpha)
         if show_progress:
             iterator.set_postfix(loss=f"{float(loss.item()):.3e}")  # type: ignore[attr-defined]
 
     with torch.no_grad():
-        for name, param in net.named_parameters():
-            if name in shadow:
-                param.data.copy_(shadow[name])
+        for sh_t, p in zip(shadow_list, tracked_params):
+            p.data.copy_(sh_t)
 
     net.eval()
     for p in net.parameters():
@@ -724,8 +754,13 @@ def run_pipeline(
         dev = torch.device(device)
 
     if dev.type == "cuda":
+        gc.collect()
+        torch.cuda.empty_cache()
         torch.cuda.synchronize(dev)
         torch.cuda.reset_peak_memory_stats(dev)
+        baseline_mem_mb = float(torch.cuda.memory_allocated(dev)) / (1024.0**2)
+    else:
+        baseline_mem_mb = float("nan")
 
     lr_hsi_np = np.asarray(LR_HSI, dtype=np.float32)
     hr_msi_np = np.asarray(HR_MSI, dtype=np.float32)
@@ -745,7 +780,7 @@ def run_pipeline(
     msi_hr_t = torch.from_numpy(np.ascontiguousarray(hr_msi_np.transpose(2, 0, 1))).to(dev)
 
     psf_for_conv = psf_np[::-1, ::-1].copy() if downsample_mode != "area" else psf_np.copy()
-    psf_hs = torch.from_numpy(psf_for_conv[None, None, ...]).to(dev).repeat(c_hs, 1, 1, 1)
+    psf_hs = torch.from_numpy(psf_for_conv[None, None, ...]).to(dev)
     srf_t = torch.from_numpy(np.ascontiguousarray(srf_np[:, :, None, None])).to(dev)
 
     # Stage 1: Train Spectral Diffusion Model (SDM)
@@ -843,6 +878,7 @@ def run_pipeline(
         "flops": int(flops_single_step),
         "macs": int(macs_single_step),
         "total_optimization_flops": int(flops_single_step * int(timesteps) * int(inner_K)),
+        "gpu_baseline_memory_mb": float(baseline_mem_mb),
         "gpu_memory_mb": float(overall_peak_mem_mb),
         "gpu_peak_memory_mb": float(overall_peak_mem_mb),
     }
@@ -851,6 +887,7 @@ def run_pipeline(
     gc.collect()
     if dev.type == "cuda":
         torch.cuda.empty_cache()
+        torch.cuda.synchronize(dev)
 
     return SR_image, stats
 

@@ -235,6 +235,16 @@ def reset_gpu_peak_memory() -> None:
         pass
 
 
+def get_gpu_current_memory_mb() -> float:
+    try:
+        if tf.config.list_physical_devices("GPU"):
+            mem_info = tf.config.experimental.get_memory_info("GPU:0")
+            return float(mem_info["current"]) / (1024.0**2)
+    except Exception:
+        pass
+    return float("nan")
+
+
 def get_gpu_peak_memory_mb() -> float:
     try:
         if tf.config.list_physical_devices("GPU"):
@@ -501,7 +511,10 @@ def run_pipeline(
 ):
     """HyperBench-facing SpectraMorph pipeline."""
     _ = psf
+    tf.keras.backend.clear_session()
+    gc.collect()
     reset_gpu_peak_memory()
+    baseline_mem_mb = get_gpu_current_memory_mb()
 
     meta = metadata or {}
     h_hr, _, c_msi = HR_MSI.shape
@@ -587,6 +600,7 @@ def run_pipeline(
         "inference_time_sec": float(inference_time),
         "num_parameters": int(num_params),
         "flops": float(flops) if not isinstance(flops, (int, np.integer)) else int(flops),
+        "gpu_baseline_memory_mb": float(baseline_mem_mb),
         "gpu_memory_mb": float(peak_mem_mb),
         "gpu_peak_memory_mb": float(peak_mem_mb),
     }

@@ -68,6 +68,16 @@ def reset_gpu_peak_memory() -> None:
         pass
 
 
+def get_gpu_current_memory_mb() -> float:
+    try:
+        if tf.config.list_physical_devices("GPU"):
+            mem_info = tf.config.experimental.get_memory_info("GPU:0")
+            return float(mem_info["current"]) / (1024.0**2)
+    except Exception:
+        pass
+    return float("nan")
+
+
 def get_gpu_peak_memory_mb() -> float:
     try:
         if tf.config.list_physical_devices("GPU"):
@@ -386,7 +396,10 @@ def run_pipeline(
     if psf is None:
         raise ValueError("SSSR requires a 2D PSF array (`inputs.psf`), got None.")
 
+    tf.keras.backend.clear_session()
+    gc.collect()
     reset_gpu_peak_memory()
+    baseline_mem_mb = get_gpu_current_memory_mb()
 
     hr_msi = np.asarray(HR_MSI, dtype=np.float32)
     lr_hsi = np.asarray(LR_HSI, dtype=np.float32)
@@ -441,6 +454,7 @@ def run_pipeline(
         "num_parameters": int(num_params),
         "flops": int(flops),
         "flops_per_pixel": float(flops) / float(num_pixels),
+        "gpu_baseline_memory_mb": float(baseline_mem_mb),
         "gpu_memory_mb": float(peak_mem_mb),
         "gpu_peak_memory_mb": float(peak_mem_mb),
     }
