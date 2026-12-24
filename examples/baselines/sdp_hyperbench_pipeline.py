@@ -533,11 +533,12 @@ def reconstruct_hsi(
 
     sqrt_ac = sdm.diff.sqrt_alphas_cumprod.to(device).float()
     sqrt_omac = sdm.diff.sqrt_one_minus_alphas_cumprod.to(device).float()
+    all_timesteps = torch.arange(sdm.timesteps, device=device, dtype=torch.long)
 
     for step_idx in iterator:
         t_idx = sdm.timesteps - 1 - step_idx
         # Uniform scalar timestep tensor (1,) broadcasts identically across all H*W pixels
-        t_one = torch.tensor([t_idx], device=device, dtype=torch.long)
+        t_one = all_timesteps[t_idx : t_idx + 1]
         s1 = sqrt_ac[t_idx]
         s2 = sqrt_omac[t_idx]
 
@@ -550,7 +551,7 @@ def reconstruct_hsi(
                 # Exact gradient accumulation across pixel chunks for large scenes (e.g. Pavia Center)
                 fid_loss = data_fidelity(x)
                 fid_loss.backward()
-                total_loss_val = float(fid_loss.item())
+                total_loss_val = float(fid_loss.item()) if show_progress else 0.0
 
                 spec_detached = x.detach().view(C_hs, n_pixels).transpose(0, 1)
                 grad_spec = torch.empty_like(spec_detached)
@@ -564,7 +565,8 @@ def reconstruct_hsi(
                     diff_loss_c = gamma * F.mse_loss(eps_c, noise_c, reduction="sum")
                     (g_c,) = torch.autograd.grad(diff_loss_c, chunk)
                     grad_spec[p0:p1] = g_c
-                    total_loss_val += float(diff_loss_c.item())
+                    if show_progress:
+                        total_loss_val += float(diff_loss_c.item())
 
                 # Chain rule through x = img.clamp(0, 1): derivative is 1 inside (0, 1) and 0 at clamped bounds
                 grad_x = grad_spec.transpose(0, 1).view(1, C_hs, H, W)
@@ -575,7 +577,8 @@ def reconstruct_hsi(
                 img.data.clamp_(0.0, 1.0)
                 with torch.no_grad():
                     img_ema.mul_(ema_d).add_(img.data, alpha=ema_a)
-                loss_acc += total_loss_val
+                if show_progress:
+                    loss_acc += total_loss_val
             else:
                 spec = x.view(C_hs, n_pixels).transpose(0, 1)
                 noise = torch.randn_like(spec)
@@ -587,7 +590,8 @@ def reconstruct_hsi(
                 img.data.clamp_(0.0, 1.0)
                 with torch.no_grad():
                     img_ema.mul_(ema_d).add_(img.data, alpha=ema_a)
-                loss_acc += float(loss.item())
+                if show_progress:
+                    loss_acc += float(loss.item())
 
         if show_progress:
             iterator.set_postfix(loss=f"{loss_acc / max(1, inner_K):7.3e}")  # type: ignore[attr-defined]
