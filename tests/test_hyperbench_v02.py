@@ -567,6 +567,35 @@ def test_official_method_fidelity_contracts():
         downsample_ratio=32,
     ) == pytest.approx((1e-4, 5e-3))
 
+    # 4. Strided BlurDown in MIAE & SDP is bit-for-bit identical to stride=1 conv + off::ratio decimation
+    import torch.nn.functional as F
+    from baselines.miae_hyperbench_pipeline import BlurDown as MIAEBlurDown
+    from baselines.sdp_hyperbench_pipeline import BlurDown as SDPBlurDown
+
+    for r_val, kh in ((4, 19), (8, 23), (16, 31)):
+        x_hr = torch.randn(1, 6, 32, 32, requires_grad=True)
+        x_ref = x_hr.detach().clone().requires_grad_(True)
+        psf_w = torch.softmax(torch.randn(6, 1, kh, kh).view(6, -1), dim=-1).view(6, 1, kh, kh)
+        off = r_val // 2
+        pad_t = kh // 2
+        pad_b = kh - 1 - pad_t
+        padded_ref = F.pad(x_ref, (pad_t, pad_b, pad_t, pad_b), mode="reflect")
+        y_ref = F.conv2d(padded_ref, psf_w, stride=1, padding=0, groups=6)[
+            :, :, off : off + (32 // r_val) * r_val : r_val, off : off + (32 // r_val) * r_val : r_val
+        ]
+        y_miae = MIAEBlurDown(32 // r_val, 32 // r_val, r_val, downsample_mode="system", sampling_offset=off)(
+            x_hr, psf_w, 6
+        )
+        y_sdp = SDPBlurDown(32 // r_val, 32 // r_val, r_val, downsample_mode="system", sampling_offset=off)(
+            x_hr, psf_w, 6
+        )
+        assert torch.allclose(y_miae, y_ref, atol=1e-6, rtol=1e-5)
+        assert torch.allclose(y_sdp, y_ref, atol=1e-6, rtol=1e-5)
+        y_ref.sum().backward()
+        y_miae.sum().backward()
+        assert x_hr.grad is not None and x_ref.grad is not None
+        assert torch.allclose(x_hr.grad, x_ref.grad, atol=1e-6, rtol=1e-5)
+
 
 @pytest.mark.parametrize(
     "method_name",

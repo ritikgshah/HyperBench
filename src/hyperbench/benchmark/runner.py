@@ -586,7 +586,9 @@ def run_benchmark(
             prediction, clipped_fraction = _clip_prediction_if_needed(prediction, config)
 
             if save_pred_dir is not None:
-                np.savez_compressed(
+                # Use uncompressed ZIP_STORED (.npz) for IEEE-754 float32 cubes:
+                # avoids 15-18s/case single-threaded zlib CPU stall while keeping identical np.load() format.
+                np.savez(
                     save_pred_dir / f"{case.case_id}.npz",
                     prediction=prediction.astype(np.float32),
                 )

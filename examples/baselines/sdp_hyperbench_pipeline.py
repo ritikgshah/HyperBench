@@ -369,19 +369,24 @@ class BlurDown:
             psf_conv = psf_conv.repeat(groups, 1, 1, 1)
 
         kh, kw = int(psf_conv.shape[-2]), int(psf_conv.shape[-1])
+        r = self.ratio
+        _, _, h_in, w_in = x.shape
         if self.downsample_mode == "area":
             pad_h = (kh - 1) // 2
             pad_w = (kw - 1) // 2
-            out = F.conv2d(x, psf_conv, None, (1, 1), (pad_h, pad_w), groups=groups)
-            sh = self.ratio // 2
-            return out[:, :, sh : sh + self.out_h * self.ratio : self.ratio, sh : sh + self.out_w * self.ratio : self.ratio]
+            padded_a = F.pad(x, (pad_w, pad_w, pad_h, pad_h), mode="constant", value=0.0)
+            sh = r // 2
+            n_rows = min(self.out_h, max(0, (h_in - sh + r - 1) // r))
+            n_cols = min(self.out_w, max(0, (w_in - sh + r - 1) // r))
+            end_h = sh + (n_rows - 1) * r + kh
+            end_w = sh + (n_cols - 1) * r + kw
+            return F.conv2d(padded_a[:, :, sh:end_h, sh:end_w], psf_conv, None, (r, r), 0, groups=groups)
 
         pad_top = kh // 2
         pad_bottom = kh - 1 - pad_top
         pad_left = kw // 2
         pad_right = kw - 1 - pad_left
 
-        _, _, h_in, w_in = x.shape
         pad_mode = (
             "reflect"
             if (max(pad_top, pad_bottom) < h_in and max(pad_left, pad_right) < w_in)
@@ -392,14 +397,17 @@ class BlurDown:
         else:
             padded = x
 
-        blurred = F.conv2d(padded, psf_conv, None, (1, 1), 0, groups=groups)
         off = self.shift
-        return blurred[
-            :,
-            :,
-            off : off + self.out_h * self.ratio : self.ratio,
-            off : off + self.out_w * self.ratio : self.ratio,
-        ]
+        n_rows = min(self.out_h, max(0, (h_in - off + r - 1) // r))
+        n_cols = min(self.out_w, max(0, (w_in - off + r - 1) // r))
+        if n_rows <= 0 or n_cols <= 0:
+            blurred = F.conv2d(padded, psf_conv, None, (1, 1), 0, groups=groups)
+            return blurred[:, :, off : off + self.out_h * r : r, off : off + self.out_w * r : r]
+
+        end_h = off + (n_rows - 1) * r + kh
+        end_w = off + (n_cols - 1) * r + kw
+        cropped = padded[:, :, off:end_h, off:end_w]
+        return F.conv2d(cropped, psf_conv, None, (r, r), 0, groups=groups)
 
 
 @dataclass

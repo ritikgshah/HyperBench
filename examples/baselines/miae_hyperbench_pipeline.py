@@ -175,7 +175,9 @@ class BlurDown:
             return F.interpolate(blurred, size=(self.out_h, self.out_w), mode="bilinear")
 
         # HyperBench v0.2 physical system-PSF forward model:
-        # symmetric/reflect padding + true flipped-kernel convolution + offset subsampling
+        # symmetric/reflect padding + true flipped-kernel strided convolution at sampling_offset.
+        # Mathematically bit-for-bit identical to stride=1 conv followed by [:, :, off::r, off::r],
+        # while avoiding (r^2 - 1)/r^2 discarded full-resolution depthwise convolutions (64x faster at r=8).
         pad_top = kh // 2
         pad_bottom = kh - 1 - pad_top
         pad_left = kw // 2
@@ -196,14 +198,18 @@ class BlurDown:
         else:
             padded = input_tensor
 
-        blurred = F.conv2d(padded, psf_conv, stride=1, padding=0, groups=groups)
+        r = self.ratio
         off = self.sampling_offset
-        return blurred[
-            :,
-            :,
-            off : off + self.out_h * self.ratio : self.ratio,
-            off : off + self.out_w * self.ratio : self.ratio,
-        ]
+        n_rows = min(self.out_h, max(0, (h_in - off + r - 1) // r))
+        n_cols = min(self.out_w, max(0, (w_in - off + r - 1) // r))
+        if n_rows <= 0 or n_cols <= 0:
+            blurred = F.conv2d(padded, psf_conv, stride=1, padding=0, groups=groups)
+            return blurred[:, :, off : off + self.out_h * r : r, off : off + self.out_w * r : r]
+
+        end_h = off + (n_rows - 1) * r + kh
+        end_w = off + (n_cols - 1) * r + kw
+        cropped = padded[:, :, off:end_h, off:end_w]
+        return F.conv2d(cropped, psf_conv, bias=None, stride=(r, r), padding=0, groups=groups)
 
 
 class AENet(nn.Module):

@@ -158,6 +158,13 @@ def _analytical_sssr_flops(c_msi: int, c_hsi: int, num_pixels: int) -> int:
     return int(num_pixels * ops_per_pixel)
 
 
+def _as_tf_variable(v: Any) -> tf.Variable:
+    """Unwrap Keras 3 `keras.Variable` to its backing `tf.Variable` (no-op in Keras 2)."""
+    if hasattr(v, "value") and isinstance(v.value, tf.Variable):
+        return v.value
+    return v
+
+
 def train_hsi_msi_model(
     mrdata: tf.Tensor,
     lrdata: tf.Tensor,
@@ -165,6 +172,7 @@ def train_hsi_msi_model(
     epochs: int = 500,
     batch_size: int = 32,
     learning_rate: float = 0.001,
+    seed: int = 42,
     show_progress: bool = False,
 ) -> tf.keras.Model:
     n_samples = int(mrdata.shape[0])
@@ -174,44 +182,131 @@ def train_hsi_msi_model(
     model = build_sssr_model(c_msi=c_msi, c_hsi=c_hsi)
     _ = model(mrdata[:1])
 
-    optimizer = tf.keras.optimizers.Adam(learning_rate=learning_rate)
     eff_bs = (
         max(1, min(int(batch_size), n_samples))
         if (batch_size and int(batch_size) > 0)
         else max(1, n_samples)
     )
-    n_steps = max(1, (n_samples + eff_bs - 1) // eff_bs)
+    n_full = n_samples // eff_bs
+    rem = n_samples - n_full * eff_bs
+    n_steps = max(1, n_full + (1 if rem > 0 else 0))
 
-    @tf.function
-    def train_epoch(x_all, y_all):
-        perm = tf.random.shuffle(tf.range(n_samples, dtype=tf.int32))
-        x_shuf = tf.gather(x_all, perm)
-        y_shuf = tf.gather(y_all, perm)
-        epoch_loss = tf.constant(0.0, dtype=tf.float32)
-        for step in tf.range(n_steps):
-            start = step * eff_bs
-            end = tf.minimum(start + eff_bs, n_samples)
-            xb = x_shuf[start:end]
-            yb = y_shuf[start:end]
-            with tf.GradientTape() as tape:
-                preds = model(xb, training=True)
-                loss = tf.reduce_mean(tf.square(yb - preds))
-            grads = tape.gradient(loss, model.trainable_variables)
-            optimizer.apply_gradients(zip(grads, model.trainable_variables))
-            epoch_loss += loss
-        return epoch_loss / float(n_steps)
+    # Extract backing tf.Variables directly so XLA (`jit_compile=True`) fuses the entire
+    # multi-epoch shuffled mini-batch training loop without Keras 3 per-step Python/bridge overhead.
+    d1, d2, d3 = model.layers[1], model.layers[2], model.layers[3]
+    w1, b1, a1 = _as_tf_variable(d1.kernel), _as_tf_variable(d1.bias), _as_tf_variable(d1.activation.alpha)
+    w2, b2, a2 = _as_tf_variable(d2.kernel), _as_tf_variable(d2.bias), _as_tf_variable(d2.activation.alpha)
+    w3, b3, a3 = _as_tf_variable(d3.kernel), _as_tf_variable(d3.bias), _as_tf_variable(d3.activation.alpha)
+    params = [w1, b1, a1, w2, b2, a2, w3, b3, a3]
 
-    iterator = range(int(epochs))
-    pbar = tqdm(iterator, desc="SSSR Training") if show_progress else iterator
+    m_vars = [tf.Variable(tf.zeros_like(p), trainable=False) for p in params]
+    v_vars = [tf.Variable(tf.zeros_like(p), trainable=False) for p in params]
+    step_var = tf.Variable(0.0, trainable=False, dtype=tf.float32)
 
-    last_loss = None
-    for epoch_idx in pbar:
-        last_loss = train_epoch(mrdata, lrdata)
-        if show_progress and (epoch_idx % 50 == 0 or epoch_idx == epochs - 1):
-            pbar.set_postfix(loss=f"{float(last_loss.numpy()):.6f}")
+    lr_c = tf.constant(float(learning_rate), dtype=tf.float32)
+    b1_c = tf.constant(0.9, dtype=tf.float32)
+    b2_c = tf.constant(0.999, dtype=tf.float32)
+    eps_c = tf.constant(1e-7, dtype=tf.float32)
 
-    if last_loss is not None:
-        _ = float(last_loss.numpy())
+    def _prelu(z: tf.Tensor, alpha: tf.Tensor) -> tf.Tensor:
+        return tf.maximum(0.0, z) + alpha * tf.minimum(0.0, z)
+
+    def _adam_batch_step(xb: tf.Tensor, yb: tf.Tensor) -> tf.Tensor:
+        with tf.GradientTape() as tape:
+            z1 = _prelu(tf.matmul(xb, w1) + b1, a1)
+            z2 = _prelu(tf.matmul(z1, w2) + b2, a2)
+            preds = _prelu(tf.matmul(z2, w3) + b3, a3)
+            loss = tf.reduce_mean(tf.square(yb - preds))
+        grads = tape.gradient(loss, params)
+        step_var.assign_add(1.0)
+        t_f = step_var
+        bc1 = 1.0 - tf.pow(b1_c, t_f)
+        bc2 = 1.0 - tf.pow(b2_c, t_f)
+        for p, g, m, v in zip(params, grads, m_vars, v_vars):
+            m_new = b1_c * m + (1.0 - b1_c) * g
+            v_new = b2_c * v + (1.0 - b2_c) * tf.square(g)
+            m.assign(m_new)
+            v.assign(v_new)
+            m_hat = m_new / bc1
+            v_hat = v_new / bc2
+            p.assign_sub(lr_c * m_hat / (tf.sqrt(v_hat) + eps_c))
+        return loss
+
+    def _run_epochs_chunk(x_all: tf.Tensor, y_all: tf.Tensor, num_ep: tf.Tensor, base_ep: tf.Tensor) -> tf.Tensor:
+        last_loss = tf.constant(0.0, dtype=tf.float32)
+        seed_c = tf.constant(int(seed), dtype=tf.int32)
+        for ep in tf.range(num_ep):
+            # XLA-compatible GPU uniform random permutation (RandomShuffle has no CUDA/XLA kernel)
+            rnd = tf.random.stateless_uniform(
+                (n_samples,),
+                seed=tf.stack([seed_c, base_ep + ep]),
+                dtype=tf.float32,
+            )
+            perm = tf.argsort(rnd)
+            x_shuf = tf.gather(x_all, perm)
+            y_shuf = tf.gather(y_all, perm)
+            epoch_loss = tf.constant(0.0, dtype=tf.float32)
+            if n_full > 0:
+                xb_full = tf.reshape(x_shuf[: n_full * eff_bs], (n_full, eff_bs, c_msi))
+                yb_full = tf.reshape(y_shuf[: n_full * eff_bs], (n_full, eff_bs, c_hsi))
+                for step in tf.range(n_full):
+                    epoch_loss += _adam_batch_step(xb_full[step], yb_full[step])
+            if rem > 0:
+                epoch_loss += _adam_batch_step(
+                    x_shuf[n_full * eff_bs :],
+                    y_shuf[n_full * eff_bs :],
+                )
+            last_loss = epoch_loss / float(n_steps)
+        return last_loss
+
+    total_ep = max(0, int(epochs))
+    if total_ep == 0:
+        return model
+
+    has_gpu = bool(tf.config.list_physical_devices("GPU"))
+    compiled_fn = tf.function(_run_epochs_chunk, jit_compile=has_gpu)
+
+    if not show_progress:
+        try:
+            final_loss = compiled_fn(
+                mrdata,
+                lrdata,
+                tf.constant(total_ep, dtype=tf.int32),
+                tf.constant(0, dtype=tf.int32),
+            )
+            _ = float(final_loss.numpy())
+        except Exception:
+            fallback_fn = tf.function(_run_epochs_chunk, jit_compile=False)
+            final_loss = fallback_fn(
+                mrdata,
+                lrdata,
+                tf.constant(total_ep, dtype=tf.int32),
+                tf.constant(0, dtype=tf.int32),
+            )
+            _ = float(final_loss.numpy())
+        return model
+
+    chunk_sz = min(50, total_ep)
+    pbar = tqdm(range(0, total_ep, chunk_sz), desc="SSSR Training")
+    active_fn = compiled_fn
+    for start_ep in pbar:
+        cur_ep = min(chunk_sz, total_ep - start_ep)
+        try:
+            l_val = active_fn(
+                mrdata,
+                lrdata,
+                tf.constant(cur_ep, dtype=tf.int32),
+                tf.constant(start_ep, dtype=tf.int32),
+            )
+        except Exception:
+            active_fn = tf.function(_run_epochs_chunk, jit_compile=False)
+            l_val = active_fn(
+                mrdata,
+                lrdata,
+                tf.constant(cur_ep, dtype=tf.int32),
+                tf.constant(start_ep, dtype=tf.int32),
+            )
+        pbar.set_postfix(epoch=start_ep + cur_ep, loss=f"{float(l_val.numpy()):.6f}")
 
     return model
 
@@ -317,6 +412,7 @@ def run_pipeline(
         epochs=int(epochs),
         batch_size=int(batch_size),
         learning_rate=float(learning_rate),
+        seed=int(meta.get("seed", 42)),
         show_progress=show_progress,
     )
     training_time = time.perf_counter() - t_train_start
