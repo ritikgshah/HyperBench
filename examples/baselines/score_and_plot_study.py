@@ -392,9 +392,12 @@ def generate_efficiency_table(
     output_tex_path: Path,
     output_csv_path: Path,
 ) -> None:
-    """Generate dedicated-L4 computational complexity & runtime summary table."""
+    """Generate dedicated-GPU computational complexity & runtime summary table."""
     if not main_rows:
         return
+
+    gpu_names = sorted({str(r.get("gpu_name", "")).strip() for r in main_rows if str(r.get("gpu_name", "")).strip()})
+    gpu_label = gpu_names[0] if len(gpu_names) == 1 else (", ".join(gpu_names) if gpu_names else "GPU")
 
     methods = ["MIAE", "C2FF", "SDP", "SSSR", "SpectraLift", "SpectraMorph"]
     csv_rows: List[Dict[str, Any]] = []
@@ -402,7 +405,7 @@ def generate_efficiency_table(
         r"\begin{table}[!t]",
         r"\centering",
         r"\footnotesize",
-        r"\caption{Mean computational complexity and solo NVIDIA L4 runtime across all five scenes in HyperBench v0.2.}",
+        f"\\caption{{Mean computational complexity and dedicated {gpu_label} runtime/VRAM telemetry across all five scenes in HyperBench v0.2.}}",
         r"\label{tab:efficiency-v02}",
         r"\begin{tabular}{|l|c|c|c|c|c|}",
         r"\hline",
@@ -452,6 +455,212 @@ def generate_efficiency_table(
             writer = csv.DictWriter(f, fieldnames=list(csv_rows[0].keys()))
             writer.writeheader()
             writer.writerows(csv_rows)
+
+
+def generate_igarss_tables(
+    main_rows: Sequence[Dict[str, Any]],
+    tables_dir: Path,
+) -> None:
+    """Generate compact IGARSS 2027 overall summary and per-scene PSNR tables."""
+    if not main_rows:
+        return
+
+    tables_dir.mkdir(parents=True, exist_ok=True)
+    gpu_names = sorted(
+        {str(r.get("gpu_name", "")).strip() for r in main_rows if str(r.get("gpu_name", "")).strip()}
+    )
+    gpu_label = gpu_names[0] if len(gpu_names) == 1 else (", ".join(gpu_names) if gpu_names else "GPU")
+    methods = ["MIAE", "C2FF", "SDP", "SSSR", "SpectraLift", "SpectraMorph"]
+
+    # 1. Overall 5-scene quality + PSF spread + compute table
+    overall_rows: List[Dict[str, Any]] = []
+    for m in methods:
+        sub = [r for r in main_rows if r.get("method_name") == m]
+        if not sub:
+            continue
+
+        def _mean(col: str, scale: float = 1.0) -> float:
+            vals = [_as_float(r.get(col)) * scale for r in sub]
+            vals = [v for v in vals if np.isfinite(v)]
+            return float(np.mean(vals)) if vals else float("nan")
+
+        psf_psnr_means = []
+        for psf in ALL_10_PSFS:
+            pv = [_as_float(r.get("PSNR")) for r in sub if r.get("psf_name") == psf]
+            pv = [v for v in pv if np.isfinite(v)]
+            if pv:
+                psf_psnr_means.append(float(np.mean(pv)))
+        psf_spread = (max(psf_psnr_means) - min(psf_psnr_means)) if len(psf_psnr_means) >= 2 else float("nan")
+
+        overall_rows.append(
+            {
+                "Method": m,
+                "PSNR": _mean("PSNR"),
+                "PSF_Spread_dB": psf_spread,
+                "SAM": _mean("SAM"),
+                "ERGAS": _mean("ERGAS"),
+                "SSIM": _mean("SSIM"),
+                "Train_s": _mean("training_time_sec"),
+                "Peak_VRAM_MB": _mean("gpu_peak_memory_mb"),
+                "Params_M": _mean("num_parameters", 1e-6),
+            }
+        )
+
+    if overall_rows:
+        def _best(col: str, higher: bool) -> float:
+            vals = [r[col] for r in overall_rows if np.isfinite(r[col])]
+            if not vals:
+                return float("nan")
+            return max(vals) if higher else min(vals)
+
+        b_psnr = _best("PSNR", True)
+        b_spread = _best("PSF_Spread_dB", False)
+        b_sam = _best("SAM", False)
+        b_ergas = _best("ERGAS", False)
+        b_ssim = _best("SSIM", True)
+
+        def _fmt(v: float, best: float, nd: int = 2) -> str:
+            if not np.isfinite(v):
+                return "--"
+            s = f"{v:.{nd}f}"
+            if np.isfinite(best) and abs(round(v, nd) - round(best, nd)) < 1e-9:
+                return f"\\textbf{{{s}}}"
+            return s
+
+        tex_lines = [
+            r"\begin{table*}[!t]",
+            r"\centering",
+            f"\\caption{{Overall cross-method quality, PSF robustness, and computational cost across all five benchmark scenes in HyperBench~v0.2 (290 physically valid cases per method; {len(main_rows):,} runs on a dedicated {gpu_label} GPU). Best accuracy values in \\textbf{{bold}}.}}",
+            r"\label{tab:igarss-overall}",
+            r"\setlength{\tabcolsep}{5pt}",
+            r"\begin{tabular}{@{}lcccccccc@{}}",
+            r"\toprule",
+            r"\textbf{Method} & \textbf{PSNR (dB) $\uparrow$} & \textbf{PSF Spread (dB) $\downarrow$} & \textbf{SAM ($^\circ$) $\downarrow$} & \textbf{ERGAS $\downarrow$} & \textbf{SSIM $\uparrow$} & \textbf{Train (s)} & \textbf{Peak VRAM (MB)} & \textbf{Params (M)} \\",
+            r"\midrule",
+        ]
+        for r in overall_rows:
+            m = r["Method"]
+            t_s = f"{r['Train_s']:.1f}" if np.isfinite(r["Train_s"]) else "--"
+            v_mb = f"{r['Peak_VRAM_MB']:.0f}" if np.isfinite(r["Peak_VRAM_MB"]) else "--"
+            p_m = f"{r['Params_M']:.3f}" if np.isfinite(r["Params_M"]) else "--"
+            tex_lines.append(
+                f"{m}~\\cite{{{m}}} & "
+                f"{_fmt(r['PSNR'], b_psnr, 2)} & "
+                f"{_fmt(r['PSF_Spread_dB'], b_spread, 2)} & "
+                f"{_fmt(r['SAM'], b_sam, 2)} & "
+                f"{_fmt(r['ERGAS'], b_ergas, 2)} & "
+                f"{_fmt(r['SSIM'], b_ssim, 4)} & "
+                f"{t_s} & {v_mb} & {p_m} \\\\"
+            )
+        tex_lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table*}"])
+        (tables_dir / "table_igarss_overall_summary.tex").write_text(
+            "\n".join(tex_lines) + "\n", encoding="utf-8"
+        )
+        with (tables_dir / "table_igarss_overall_summary.csv").open(
+            "w", newline="", encoding="utf-8"
+        ) as f:
+            writer = csv.DictWriter(f, fieldnames=list(overall_rows[0].keys()))
+            writer.writeheader()
+            for r in overall_rows:
+                writer.writerow(
+                    {k: (round(v, 4) if isinstance(v, float) and np.isfinite(v) else v) for k, v in r.items()}
+                )
+
+    # 2. Compact per-scene mean PSNR table
+    scene_order = ["dc_mall", "ksc", "pavia_university", "pavia_center", "botswana"]
+    scene_matrix: Dict[str, Dict[str, float]] = {m: {} for m in methods}
+    for m in methods:
+        for sc in scene_order:
+            vals = [
+                _as_float(r.get("PSNR"))
+                for r in main_rows
+                if r.get("method_name") == m and r.get("scene_name") == sc
+            ]
+            vals = [v for v in vals if np.isfinite(v)]
+            scene_matrix[m][sc] = float(np.mean(vals)) if vals else float("nan")
+
+    best_per_scene = {}
+    for sc in scene_order:
+        vals = [scene_matrix[m][sc] for m in methods if np.isfinite(scene_matrix[m][sc])]
+        best_per_scene[sc] = max(vals) if vals else float("nan")
+
+    ps_lines = [
+        r"\begin{table}[!t]",
+        r"\centering",
+        r"\caption{Mean PSNR (dB; higher is better) per scene across all valid PSF and $(r, c)$ configurations in HyperBench~v0.2 (70 cases each on DC Mall and KSC; 50 each on Pavia U, Pavia C, and Botswana). Best per scene in \textbf{bold}.}",
+        r"\label{tab:igarss-per-scene}",
+        r"\setlength{\tabcolsep}{3.5pt}",
+        r"\footnotesize",
+        r"\begin{tabular}{@{}lccccc@{}}",
+        r"\toprule",
+        r"\textbf{Method} & \textbf{DC Mall} & \textbf{KSC} & \textbf{Pavia U} & \textbf{Pavia C} & \textbf{Botswana} \\",
+        r"\midrule",
+    ]
+    ps_csv_rows: List[Dict[str, Any]] = []
+    for m in methods:
+        cells = []
+        row_csv: Dict[str, Any] = {"Method": m}
+        for sc in scene_order:
+            v = scene_matrix[m][sc]
+            row_csv[sc] = round(v, 4) if np.isfinite(v) else ""
+            if not np.isfinite(v):
+                cells.append("--")
+            elif np.isfinite(best_per_scene[sc]) and abs(round(v, 2) - round(best_per_scene[sc], 2)) < 1e-9:
+                cells.append(f"\\textbf{{{v:.2f}}}")
+            else:
+                cells.append(f"{v:.2f}")
+        ps_csv_rows.append(row_csv)
+        ps_lines.append(f"{m} & " + " & ".join(cells) + r" \\")
+    ps_lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table}"])
+    (tables_dir / "table_igarss_per_scene_psnr.tex").write_text(
+        "\n".join(ps_lines) + "\n", encoding="utf-8"
+    )
+    with (tables_dir / "table_igarss_per_scene_psnr.csv").open(
+        "w", newline="", encoding="utf-8"
+    ) as f:
+        writer = csv.DictWriter(f, fieldnames=["Method", *scene_order])
+        writer.writeheader()
+        writer.writerows(ps_csv_rows)
+
+
+def write_v1_vs_v2_bridge_summary(
+    main_rows: Sequence[Dict[str, Any]],
+    output_csv_path: Path,
+) -> None:
+    """Summarize paired differences between native float64 v0.2 metrics and legacy V1_* metrics."""
+    if not main_rows:
+        return
+    pairs = [("PSNR", "V1_PSNR"), ("SSIM", "V1_SSIM"), ("ERGAS", "V1_ERGAS"), ("SAM", "V1_SAM")]
+    out_rows: List[Dict[str, Any]] = []
+    for m in ["ALL", *ALL_6_METHODS]:
+        sub = main_rows if m == "ALL" else [r for r in main_rows if r.get("method_name") == m]
+        if not sub:
+            continue
+        entry: Dict[str, Any] = {"Method": m, "N": len(sub)}
+        for col_v2, col_v1 in pairs:
+            diffs = []
+            v2_vals, v1_vals = [], []
+            for r in sub:
+                a = _as_float(r.get(col_v2))
+                b = _as_float(r.get(col_v1))
+                if np.isfinite(a) and np.isfinite(b):
+                    v2_vals.append(a)
+                    v1_vals.append(b)
+                    diffs.append(a - b)
+            entry[f"{col_v2}_mean"] = round(float(np.mean(v2_vals)), 4) if v2_vals else ""
+            entry[f"{col_v1}_mean"] = round(float(np.mean(v1_vals)), 4) if v1_vals else ""
+            entry[f"delta_{col_v2}_minus_V1_mean"] = round(float(np.mean(diffs)), 4) if diffs else ""
+            entry[f"abs_delta_{col_v2}_mean"] = (
+                round(float(np.mean(np.abs(diffs))), 4) if diffs else ""
+            )
+        out_rows.append(entry)
+
+    if out_rows:
+        output_csv_path.parent.mkdir(parents=True, exist_ok=True)
+        with output_csv_path.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=list(out_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(out_rows)
 
 
 def plot_psfs_and_srfs_v02(figures_dir: Path) -> None:
@@ -866,6 +1075,8 @@ def run_full_cpu_scoring_and_plotting(
             output_tex_path=tables_dir / "table_efficiency_summary.tex",
             output_csv_path=tables_dir / "table_efficiency_summary.csv",
         )
+        generate_igarss_tables(main_rows, tables_dir)
+        write_v1_vs_v2_bridge_summary(main_rows, results_dir / "v1_vs_v2_metric_bridge_summary.csv")
 
     if main_rows and diag_rows:
         generate_matched_vs_mismatched_table(
@@ -892,9 +1103,11 @@ def run_full_cpu_scoring_and_plotting(
 
 
 __all__ = [
+    "generate_igarss_tables",
     "plot_matched_vs_mismatched_psf",
     "plot_psfs_and_srfs_v02",
     "plot_three_panel_robustness",
     "run_full_cpu_scoring_and_plotting",
     "score_one_job",
+    "write_v1_vs_v2_bridge_summary",
 ]

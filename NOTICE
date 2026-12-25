@@ -16,18 +16,18 @@ published algorithms and official public repositories:
    - Official repository: https://github.com/liuofficial/MIAE
    - Integration file: `examples/baselines/miae_hyperbench_pipeline.py`
 
-2. **C2FF / UMC2FF (Unsupervised Multisensor Coarse-to-Fine Fusion)**
-   - Paper: J. Li, K. Zheng, L. Gao, Z. Han, Z. Li, and J. Chanussot, *"Unsupervised Multisensor Coarse-to-Fine Fusion for Hyperspectral Imagery Super-Resolution,"* IEEE Geoscience and Remote Sensing Letters (GRSL), vol. 20, 2023.
+2. **C2FF / UMC2FF (Model-Guided Coarse-to-Fine Fusion Network)**
+   - Paper: J. Li, K. Zheng, W. Liu, Z. Li, H. Yu, and L. Ni, *"Model-Guided Coarse-to-Fine Fusion Network for Unsupervised Hyperspectral Image Super-Resolution,"* IEEE Geoscience and Remote Sensing Letters (GRSL), vol. 20, pp. 1–5, 2023.
    - Official repository: https://github.com/JiaxinLiCAS/UMC2FF_GRSL
    - Integration file: `examples/baselines/c2ff_hyperbench_pipeline.py`
 
 3. **SDP (Spectral Diffusion Prior)**
-   - Paper: J. Liu, Z. Wu, and L. Xiao, *"A Spectral Diffusion Prior for Unsupervised Hyperspectral Image Super-Resolution,"* IEEE Transactions on Geoscience and Remote Sensing (TGRS), vol. 62, 2024.
+   - Paper: J. Liu, Z. Wu, and L. Xiao, *"A Spectral Diffusion Prior for Unsupervised Hyperspectral Image Super-Resolution,"* IEEE Transactions on Geoscience and Remote Sensing (TGRS), vol. 62, pp. 1–13, 2024.
    - Official repository: https://github.com/liuofficial/SDP
    - Integration file: `examples/baselines/sdp_hyperbench_pipeline.py`
 
-4. **SSSR (Self-Supervised Spectral-Spatial Super-Resolution)**
-   - Paper: A. Rajaei, M. Dalla Mura, et al., *"Hyperspectral and multispectral image fusion using a fast self-supervised spectral super-resolution approach,"* Scientific Reports, vol. 14, 2024.
+4. **SSSR (Self-Supervised Spectral Super-Resolution)**
+   - Paper: A. Rajaei, E. Abiri, and M. S. Helfroush, *"Self-supervised spectral super-resolution for a fast hyperspectral and multispectral image fusion,"* Scientific Reports, vol. 14, no. 1, art. no. 29820, 2024.
    - Official repository: https://github.com/rajaei-arash/SSSR-HSI-MSI-Fusion
    - Integration file: `examples/baselines/sssr_hyperbench_pipeline.py`
 
