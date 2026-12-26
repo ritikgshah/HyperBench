@@ -1,27 +1,34 @@
 # Author: Ritik Shah
 
-"""Offline CPU metric scorer, CSV consolidator, and paper table/figure generator.
+"""Offline CPU metric scorer, CSV consolidator, and publication table/figure generator.
 
 Runs entirely on a Colab CPU runtime (`0 GPU Compute Units`):
-1. Scores every GPU-saved `.npz` prediction cube across `main_v02` and
-   `diag_optics_mismatch` with:
-   - Full-scene HyperBench v0.2 vectorized float64 metrics (`RMSE, PSNR, SSIM, UIQI, ERGAS, SAM`)
-   - Legacy v0.1 bridge metrics (`V1_PSNR, V1_SSIM, V1_ERGAS, V1_SAM`)
-   - Held-out TGRS test-split metrics (`SPLIT_RMSE, SPLIT_PSNR, SPLIT_SSIM, SPLIT_UIQI, SPLIT_ERGAS, SPLIT_SAM`)
-     evaluated on `image[tgrs_test_split_row:, :, :]` so Phase-2 TGRS comparisons
-     against supervised methods require zero duplicate GPU runs.
+1. Scores every GPU-saved `.npz` prediction cube across all 30 `(scene, method)` jobs
+   using RAM-aware, GIL-free multi-threaded NumPy/SciPy workers sharing one read-only
+   `gt_hsi` cube in memory:
+   - Full-scene native float64 metrics (`RMSE, PSNR, SSIM, UIQI, ERGAS, SAM`)
+   - Held-out Phase-2 IEEE TGRS test-split metrics (`SPLIT_RMSE .. SPLIT_SAM`)
+     evaluated on `image[tgrs_test_split_row:, :, :]`
+   - Optional legacy bridge metrics (`include_legacy_v1_metrics=False` by default)
 2. Merges GPU timing, parameter count, FLOPs, and peak VRAM columns from
    `results/raw_gpu_timings/`.
-3. Writes consolidated master CSVs, publication-ready LaTeX `.tex` tables, and
-   vector `.pdf` figures for `HyperBench arXiv v2` and `IEEE IGARSS 2027`.
+3. Exports consolidated master CSVs, unconfounded per-axis analytical summary CSVs
+   (`by_rc`, `by_rc_vnir_swir_2scenes`, `by_ratio_c4`, `by_bands_r8`, `per_scene`,
+   `by_psf`), publication-ready LaTeX `.tex` tables, and crisp vector `.pdf` figures
+   (`PSFs.pdf`, `SRFs.pdf`, `fig_robustness_psnr.pdf`, `fig_robustness_sam.pdf`)
+   ready for arXiv and IEEE IGARSS 2027.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import csv
+import gc
+import os
 from pathlib import Path
 import sys
-from typing import Any, Dict, List, Sequence
+import time
+from typing import Any, Dict, List, Optional, Sequence
 
 import matplotlib
 matplotlib.use("Agg")
@@ -44,7 +51,6 @@ _configure_paths()
 from baselines.study_protocol import (  # noqa: E402
     ALL_10_PSFS,
     ALL_6_METHODS,
-    PSF_DEPENDENT_METHODS,
     SCENES_REGISTRY,
     build_all_phase1_jobs,
     build_suite_benchmark_config,
@@ -56,9 +62,9 @@ from hyperbench import (  # noqa: E402
     resolve_scene_wavelengths,
 )
 from hyperbench.benchmark.generator import generate_cases  # noqa: E402
+from hyperbench.benchmark.runner import _prepare_gt_scene  # noqa: E402
 from hyperbench.degradations.srf import build_gaussian_srf, get_srf_band_specs  # noqa: E402
 from hyperbench.io import load_hsi  # noqa: E402
-from hyperbench.benchmark.runner import _prepare_gt_scene  # noqa: E402
 
 
 PSF_DISPLAY = {
@@ -66,7 +72,7 @@ PSF_DISPLAY = {
     "kolmogorov": "Kolmog.",
     "airy": "Airy",
     "moffat": "Moffat",
-    "sinc": "Sinc",
+    "sinc": "Sinc$^2$",
     "lorentzian2": "Lorentz$^2$",
     "hermite": "Hermite",
     "parabolic": "Parabolic",
@@ -79,13 +85,15 @@ PSF_DISPLAY_PLAIN = {
     "kolmogorov": "Kolmogorov",
     "airy": "Airy",
     "moffat": "Moffat",
-    "sinc": "Sinc",
-    "lorentzian2": "Lorentz^2",
+    "sinc": "Sinc²",
+    "lorentzian2": "Lorentz²",
     "hermite": "Hermite",
     "parabolic": "Parabolic",
     "gabor": "Gabor",
     "delta": "Delta",
 }
+
+METHOD_ORDER = ["MIAE", "C2FF", "SDP", "SSSR", "SpectraLift", "SpectraMorph"]
 
 METHOD_STYLE = {
     "MIAE": {"color": "#1f77b4", "marker": "o"},
@@ -96,30 +104,112 @@ METHOD_STYLE = {
     "SpectraMorph": {"color": "#111111", "marker": "*"},
 }
 
+VNIR_SWIR_SCENES = ("dc_mall", "ksc")
+
+
+def _as_float(val: Any) -> float:
+    try:
+        if val is None or val == "":
+            return float("nan")
+        return float(val)
+    except Exception:
+        return float("nan")
+
+
+def _available_ram_bytes() -> Optional[int]:
+    """Read MemAvailable in bytes from Linux /proc/meminfo when available."""
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.exists():
+        return None
+    try:
+        for line in meminfo.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1]) * 1024
+    except Exception:
+        return None
+    return None
+
+
+def _select_safe_workers(
+    gt_num_elements: int,
+    requested_workers: Optional[int] = None,
+) -> int:
+    """Choose a safe CPU thread count that avoids OOM on large cubes (e.g., Pavia Centre).
+
+    Each concurrent float64 SSIM/UIQI evaluation temporarily holds ~8.5x the float64
+    cube size (~68 bytes per voxel). We budget at most 60% of MemAvailable.
+    """
+    cpu_cap = min(6, max(1, os.cpu_count() or 2))
+    if requested_workers is not None and requested_workers > 0:
+        return int(requested_workers)
+
+    avail = _available_ram_bytes()
+    if avail is None:
+        return min(2, cpu_cap)
+
+    # Subtract ~1.5 GB headroom for Python, matplotlib, and shared gt_hsi
+    usable = max(0, int(avail * 0.60) - int(1.5 * (1024**3)))
+    per_thread_bytes = max(1, int(gt_num_elements) * 68)
+    mem_cap = max(1, usable // per_thread_bytes)
+    return max(1, min(cpu_cap, mem_cap))
+
+
+def _format_gpu_label(rows: Sequence[Dict[str, Any]]) -> str:
+    gpu_names = sorted(
+        {str(r.get("gpu_name", "")).strip() for r in rows if str(r.get("gpu_name", "")).strip()}
+    )
+    if not gpu_names:
+        return "NVIDIA A100-SXM4"
+    if len(gpu_names) == 1:
+        return gpu_names[0]
+    if all("A100-SXM4" in g for g in gpu_names):
+        return "NVIDIA A100-SXM4 (80GB/40GB)"
+    return ", ".join(gpu_names)
+
+
+def _fmt_duration(seconds: float) -> str:
+    s = max(0, int(round(seconds)))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h {m:02d}m {sec:02d}s"
+    if m > 0:
+        return f"{m}m {sec:02d}s"
+    return f"{sec}s"
+
 
 def score_one_job(
     job: Dict[str, Any],
     scored_csv_path: Path,
     *,
-    include_legacy_v1_metrics: bool = True,
+    include_legacy_v1_metrics: bool = False,
     include_tgrs_split_metrics: bool = True,
     force_rescore: bool = False,
-) -> List[Dict[str, Any]]:
-    """Score all saved `.npz` predictions for one `(suite, scene, method)` job on CPU."""
+    num_workers: Optional[int] = None,
+) -> tuple[List[Dict[str, Any]], int, bool]:
+    """Score all saved `.npz` predictions for one `(suite, scene, method)` job on CPU.
+
+    Returns `(rows, workers_used, loaded_from_cache)`.
+    """
     pred_dir = Path(job["predictions_dir"])
     if not pred_dir.exists():
-        return []
+        return [], 0, False
 
     npz_files = sorted(pred_dir.glob("case_*.npz"))
     if not npz_files:
-        return []
+        return [], 0, False
 
     if scored_csv_path.exists() and not force_rescore:
         with scored_csv_path.open("r", newline="", encoding="utf-8") as f:
             existing_rows = list(csv.DictReader(f))
         existing_ids = {r.get("case_id") for r in existing_rows}
-        if all(p.stem in existing_ids for p in npz_files):
-            return existing_rows
+        has_split = (not include_tgrs_split_metrics) or (
+            bool(existing_rows) and "SPLIT_PSNR" in existing_rows[0]
+        )
+        if has_split and all(p.stem in existing_ids for p in npz_files):
+            return existing_rows, 0, True
 
     suite_name = str(job["suite_name"])
     scene_name = str(job["scene_name"])
@@ -152,12 +242,11 @@ def score_one_job(
     cases_by_id = {c.case_id: c for c in generate_cases(cfg)}
     split_row = int(SCENES_REGISTRY[scene_name]["tgrs_test_split_row"])
 
-    results = BenchmarkResults()
-    for npz_file in npz_files:
+    def _score_single(npz_file: Path) -> Optional[Dict[str, Any]]:
         case_id = npz_file.stem
         case = cases_by_id.get(case_id)
         if case is None:
-            continue
+            return None
 
         with np.load(npz_file) as z:
             pred = z["prediction"].astype(np.float32)
@@ -211,11 +300,26 @@ def score_one_job(
                 row[f"SPLIT_{k}"] = v
 
         row["status"] = "success"
-        results.add_row(row)
+        return row
+
+    workers = _select_safe_workers(gt_hsi.size, requested_workers=num_workers)
+    results = BenchmarkResults()
+    if workers <= 1:
+        for npz_file in npz_files:
+            row = _score_single(npz_file)
+            if row is not None:
+                results.add_row(row)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for row in ex.map(_score_single, npz_files):
+                if row is not None:
+                    results.add_row(row)
 
     scored_csv_path.parent.mkdir(parents=True, exist_ok=True)
     results.to_csv(scored_csv_path)
-    return results.rows
+    del gt_hsi
+    gc.collect()
+    return results.rows, workers, False
 
 
 def write_consolidated_csv(rows: Sequence[Dict[str, Any]], output_path: Path) -> None:
@@ -226,15 +330,6 @@ def write_consolidated_csv(rows: Sequence[Dict[str, Any]], output_path: Path) ->
         res.add_row(dict(r))
     output_path.parent.mkdir(parents=True, exist_ok=True)
     res.to_csv(output_path)
-
-
-def _as_float(val: Any) -> float:
-    try:
-        if val is None or val == "":
-            return float("nan")
-        return float(val)
-    except Exception:
-        return float("nan")
 
 
 def generate_psf_latex_table(
@@ -266,6 +361,7 @@ def generate_psf_latex_table(
         r"\begin{table}[!t]",
         r"\centering",
         r"\footnotesize",
+        r"\setlength{\tabcolsep}{2.8pt}",
         f"\\caption{{{caption}}}",
         f"\\label{{{label}}}",
         "\\begin{tabular}{|l|" + "c|" * len(methods) + "}",
@@ -298,7 +394,7 @@ def generate_psf_latex_table(
             if not np.isfinite(val):
                 row_cells.append("--")
             elif np.isfinite(best_val) and abs(round(val, 2) - round(best_val, 2)) < 1e-9:
-                row_cells.append(f"{{\\bf {val:.2f}}}")
+                row_cells.append(f"\\textbf{{{val:.2f}}}")
             else:
                 row_cells.append(f"{val:.2f}")
         csv_rows.append(csv_row)
@@ -315,78 +411,6 @@ def generate_psf_latex_table(
         writer.writerows(csv_rows)
 
 
-def generate_matched_vs_mismatched_table(
-    main_rows: Sequence[Dict[str, Any]],
-    diag_rows: Sequence[Dict[str, Any]],
-    output_tex_path: Path,
-    output_csv_path: Path,
-) -> None:
-    if not diag_rows:
-        return
-
-    anchor_main = [
-        r
-        for r in main_rows
-        if r.get("scene_name") in {"dc_mall", "pavia_university"}
-        and int(float(r.get("downsampling_ratio", 0))) == 8
-        and int(float(r.get("msi_band_count", 0))) == 4
-        and r.get("method_name") in set(PSF_DEPENDENT_METHODS)
-    ]
-
-    csv_rows: List[Dict[str, Any]] = []
-    tex_lines = [
-        r"\begin{table*}[!t]",
-        r"\centering",
-        r"\footnotesize",
-        r"\caption{Diagnostic ablation at $(r=8, c=4)$ on Washington DC Mall and Pavia University: mean PSNR (dB) when PSF-dependent methods receive the matched system PSF ($K = P_{\mathrm{optics}} * B_r$) vs.\ the mismatched optics-only PSF ($P_{\mathrm{optics}}$) on identical degraded observations.}",
-        r"\label{tab:matched-vs-mismatched-psf}",
-        r"\begin{tabular}{|l|cc|cc|cc|cc|}",
-        r"\hline",
-        r" & \multicolumn{2}{c|}{MIAE} & \multicolumn{2}{c|}{SSSR} & \multicolumn{2}{c|}{SDP} & \multicolumn{2}{c|}{C2FF} \\",
-        r"PSF & Optics & System & Optics & System & Optics & System & Optics & System \\",
-        r"\hline",
-    ]
-
-    for psf in ALL_10_PSFS:
-        cells = []
-        c_row: Dict[str, Any] = {"PSF": psf}
-        for m in ("MIAE", "SSSR", "SDP", "C2FF"):
-            v_opt = [
-                _as_float(r.get("PSNR"))
-                for r in diag_rows
-                if r.get("psf_name") == psf and r.get("method_name") == m
-            ]
-            v_sys = [
-                _as_float(r.get("PSNR"))
-                for r in anchor_main
-                if r.get("psf_name") == psf and r.get("method_name") == m
-            ]
-            v_opt = [x for x in v_opt if np.isfinite(x)]
-            v_sys = [x for x in v_sys if np.isfinite(x)]
-            m_opt = float(np.mean(v_opt)) if v_opt else float("nan")
-            m_sys = float(np.mean(v_sys)) if v_sys else float("nan")
-            c_row[f"{m}_optics_PSNR"] = round(m_opt, 4) if np.isfinite(m_opt) else ""
-            c_row[f"{m}_system_PSNR"] = round(m_sys, 4) if np.isfinite(m_sys) else ""
-            c_row[f"{m}_gain_dB"] = (
-                round(m_sys - m_opt, 4) if (np.isfinite(m_opt) and np.isfinite(m_sys)) else ""
-            )
-            cells.append(f"{m_opt:.2f}" if np.isfinite(m_opt) else "--")
-            cells.append(f"{{\\bf {m_sys:.2f}}}" if np.isfinite(m_sys) else "--")
-
-        csv_rows.append(c_row)
-        tex_lines.append(f"{PSF_DISPLAY[psf]} & " + " & ".join(cells) + r" \\")
-        tex_lines.append(r"\hline")
-
-    tex_lines.extend([r"\end{tabular}", r"\end{table*}"])
-    output_tex_path.parent.mkdir(parents=True, exist_ok=True)
-    output_tex_path.write_text("\n".join(tex_lines) + "\n", encoding="utf-8")
-
-    with output_csv_path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(csv_rows[0].keys()))
-        writer.writeheader()
-        writer.writerows(csv_rows)
-
-
 def generate_efficiency_table(
     main_rows: Sequence[Dict[str, Any]],
     output_tex_path: Path,
@@ -396,24 +420,22 @@ def generate_efficiency_table(
     if not main_rows:
         return
 
-    gpu_names = sorted({str(r.get("gpu_name", "")).strip() for r in main_rows if str(r.get("gpu_name", "")).strip()})
-    gpu_label = gpu_names[0] if len(gpu_names) == 1 else (", ".join(gpu_names) if gpu_names else "GPU")
-
-    methods = ["MIAE", "C2FF", "SDP", "SSSR", "SpectraLift", "SpectraMorph"]
+    gpu_label = _format_gpu_label(main_rows)
     csv_rows: List[Dict[str, Any]] = []
     tex_lines = [
         r"\begin{table}[!t]",
         r"\centering",
         r"\footnotesize",
-        f"\\caption{{Mean computational complexity and dedicated {gpu_label} runtime/VRAM telemetry across all five scenes in HyperBench v0.2.}}",
-        r"\label{tab:efficiency-v02}",
+        r"\setlength{\tabcolsep}{3.0pt}",
+        f"\\caption{{Mean computational complexity and dedicated {gpu_label} runtime and peak VRAM telemetry across all five benchmark scenes (290 cases per method).}}",
+        r"\label{tab:efficiency}",
         r"\begin{tabular}{|l|c|c|c|c|c|}",
         r"\hline",
-        r"Method & Params (M) & FLOPs (G) & Peak VRAM (MB) & Train (s) & Infer (s) \\",
+        r"Method & Params (M) & FLOPs (G) & VRAM (MB) & Train (s) & Infer (s) \\",
         r"\hline",
     ]
 
-    for m in methods:
+    for m in METHOD_ORDER:
         sub = [r for r in main_rows if r.get("method_name") == m]
         if not sub:
             continue
@@ -461,20 +483,16 @@ def generate_igarss_tables(
     main_rows: Sequence[Dict[str, Any]],
     tables_dir: Path,
 ) -> None:
-    """Generate compact IGARSS 2027 overall summary and per-scene PSNR tables."""
+    """Generate clean, self-contained IGARSS 2027 overall summary and per-scene PSNR tables."""
     if not main_rows:
         return
 
     tables_dir.mkdir(parents=True, exist_ok=True)
-    gpu_names = sorted(
-        {str(r.get("gpu_name", "")).strip() for r in main_rows if str(r.get("gpu_name", "")).strip()}
-    )
-    gpu_label = gpu_names[0] if len(gpu_names) == 1 else (", ".join(gpu_names) if gpu_names else "GPU")
-    methods = ["MIAE", "C2FF", "SDP", "SSSR", "SpectraLift", "SpectraMorph"]
+    gpu_label = _format_gpu_label(main_rows)
 
     # 1. Overall 5-scene quality + PSF spread + compute table
     overall_rows: List[Dict[str, Any]] = []
-    for m in methods:
+    for m in METHOD_ORDER:
         sub = [r for r in main_rows if r.get("method_name") == m]
         if not sub:
             continue
@@ -485,24 +503,40 @@ def generate_igarss_tables(
             return float(np.mean(vals)) if vals else float("nan")
 
         psf_psnr_means = []
+        psf_sam_means = []
         for psf in ALL_10_PSFS:
             pv = [_as_float(r.get("PSNR")) for r in sub if r.get("psf_name") == psf]
             pv = [v for v in pv if np.isfinite(v)]
             if pv:
                 psf_psnr_means.append(float(np.mean(pv)))
-        psf_spread = (max(psf_psnr_means) - min(psf_psnr_means)) if len(psf_psnr_means) >= 2 else float("nan")
+            sv = [_as_float(r.get("SAM")) for r in sub if r.get("psf_name") == psf]
+            sv = [v for v in sv if np.isfinite(v)]
+            if sv:
+                psf_sam_means.append(float(np.mean(sv)))
+
+        psf_psnr_spread = (
+            (max(psf_psnr_means) - min(psf_psnr_means)) if len(psf_psnr_means) >= 2 else float("nan")
+        )
+        psf_sam_spread = (
+            (max(psf_sam_means) - min(psf_sam_means)) if len(psf_sam_means) >= 2 else float("nan")
+        )
 
         overall_rows.append(
             {
                 "Method": m,
                 "PSNR": _mean("PSNR"),
-                "PSF_Spread_dB": psf_spread,
+                "PSF_Spread_dB": psf_psnr_spread,
                 "SAM": _mean("SAM"),
+                "PSF_SAM_Spread_deg": psf_sam_spread,
                 "ERGAS": _mean("ERGAS"),
                 "SSIM": _mean("SSIM"),
+                "RMSE": _mean("RMSE"),
+                "UIQI": _mean("UIQI"),
                 "Train_s": _mean("training_time_sec"),
+                "Infer_s": _mean("inference_time_sec"),
                 "Peak_VRAM_MB": _mean("gpu_peak_memory_mb"),
                 "Params_M": _mean("num_parameters", 1e-6),
+                "FLOPs_G": _mean("flops", 1e-9),
             }
         )
 
@@ -530,7 +564,7 @@ def generate_igarss_tables(
         tex_lines = [
             r"\begin{table*}[!t]",
             r"\centering",
-            f"\\caption{{Overall cross-method quality, PSF robustness, and computational cost across all five benchmark scenes in HyperBench~v0.2 (290 physically valid cases per method; {len(main_rows):,} runs on a dedicated {gpu_label} GPU). Best accuracy values in \\textbf{{bold}}.}}",
+            f"\\caption{{Overall cross-method quality, cross-PSF robustness, and computational cost across all five benchmark scenes in HyperBench (290 physically valid cases per method; {len(main_rows):,} runs on dedicated {gpu_label} GPUs). Best accuracy and stability values in \\textbf{{bold}}.}}",
             r"\label{tab:igarss-overall}",
             r"\setlength{\tabcolsep}{5pt}",
             r"\begin{tabular}{@{}lcccccccc@{}}",
@@ -544,7 +578,7 @@ def generate_igarss_tables(
             v_mb = f"{r['Peak_VRAM_MB']:.0f}" if np.isfinite(r["Peak_VRAM_MB"]) else "--"
             p_m = f"{r['Params_M']:.3f}" if np.isfinite(r["Params_M"]) else "--"
             tex_lines.append(
-                f"{m}~\\cite{{{m}}} & "
+                f"{m}~\\citep{{{m}}} & "
                 f"{_fmt(r['PSNR'], b_psnr, 2)} & "
                 f"{_fmt(r['PSF_Spread_dB'], b_spread, 2)} & "
                 f"{_fmt(r['SAM'], b_sam, 2)} & "
@@ -568,8 +602,8 @@ def generate_igarss_tables(
 
     # 2. Compact per-scene mean PSNR table
     scene_order = ["dc_mall", "ksc", "pavia_university", "pavia_center", "botswana"]
-    scene_matrix: Dict[str, Dict[str, float]] = {m: {} for m in methods}
-    for m in methods:
+    scene_matrix: Dict[str, Dict[str, float]] = {m: {} for m in METHOD_ORDER}
+    for m in METHOD_ORDER:
         for sc in scene_order:
             vals = [
                 _as_float(r.get("PSNR"))
@@ -581,13 +615,13 @@ def generate_igarss_tables(
 
     best_per_scene = {}
     for sc in scene_order:
-        vals = [scene_matrix[m][sc] for m in methods if np.isfinite(scene_matrix[m][sc])]
+        vals = [scene_matrix[m][sc] for m in METHOD_ORDER if np.isfinite(scene_matrix[m][sc])]
         best_per_scene[sc] = max(vals) if vals else float("nan")
 
     ps_lines = [
         r"\begin{table}[!t]",
         r"\centering",
-        r"\caption{Mean PSNR (dB; higher is better) per scene across all valid PSF and $(r, c)$ configurations in HyperBench~v0.2 (70 cases each on DC Mall and KSC; 50 each on Pavia U, Pavia C, and Botswana). Best per scene in \textbf{bold}.}",
+        r"\caption{Mean PSNR (dB; higher is better) per scene across all valid PSF and $(r, c)$ configurations in HyperBench (70 cases each on DC Mall and KSC; 50 each on Pavia U, Pavia C, and Botswana). Best per scene in \textbf{bold}.}",
         r"\label{tab:igarss-per-scene}",
         r"\setlength{\tabcolsep}{3.5pt}",
         r"\footnotesize",
@@ -597,7 +631,7 @@ def generate_igarss_tables(
         r"\midrule",
     ]
     ps_csv_rows: List[Dict[str, Any]] = []
-    for m in methods:
+    for m in METHOD_ORDER:
         cells = []
         row_csv: Dict[str, Any] = {"Method": m}
         for sc in scene_order:
@@ -623,73 +657,136 @@ def generate_igarss_tables(
         writer.writerows(ps_csv_rows)
 
 
-def write_v1_vs_v2_bridge_summary(
+def write_axis_breakdown_csvs(
     main_rows: Sequence[Dict[str, Any]],
-    output_csv_path: Path,
+    tables_dir: Path,
 ) -> None:
-    """Summarize paired differences between native float64 v0.2 metrics and legacy V1_* metrics."""
+    """Export unconfounded per-(r,c), spatial-ratio, MSI-band, scene, and PSF CSVs."""
     if not main_rows:
         return
-    pairs = [("PSNR", "V1_PSNR"), ("SSIM", "V1_SSIM"), ("ERGAS", "V1_ERGAS"), ("SAM", "V1_SAM")]
-    out_rows: List[Dict[str, Any]] = []
-    for m in ["ALL", *ALL_6_METHODS]:
-        sub = main_rows if m == "ALL" else [r for r in main_rows if r.get("method_name") == m]
-        if not sub:
-            continue
-        entry: Dict[str, Any] = {"Method": m, "N": len(sub)}
-        for col_v2, col_v1 in pairs:
-            diffs = []
-            v2_vals, v1_vals = [], []
-            for r in sub:
-                a = _as_float(r.get(col_v2))
-                b = _as_float(r.get(col_v1))
-                if np.isfinite(a) and np.isfinite(b):
-                    v2_vals.append(a)
-                    v1_vals.append(b)
-                    diffs.append(a - b)
-            entry[f"{col_v2}_mean"] = round(float(np.mean(v2_vals)), 4) if v2_vals else ""
-            entry[f"{col_v1}_mean"] = round(float(np.mean(v1_vals)), 4) if v1_vals else ""
-            entry[f"delta_{col_v2}_minus_V1_mean"] = round(float(np.mean(diffs)), 4) if diffs else ""
-            entry[f"abs_delta_{col_v2}_mean"] = (
-                round(float(np.mean(np.abs(diffs))), 4) if diffs else ""
-            )
-        out_rows.append(entry)
+    tables_dir.mkdir(parents=True, exist_ok=True)
+    metric_cols = ("RMSE", "PSNR", "SSIM", "UIQI", "ERGAS", "SAM")
+    rc_order = [(4, 4), (8, 3), (8, 4), (8, 8), (8, 16), (16, 4), (32, 4)]
 
-    if out_rows:
-        output_csv_path.parent.mkdir(parents=True, exist_ok=True)
-        with output_csv_path.open("w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=list(out_rows[0].keys()))
-            writer.writeheader()
-            writer.writerows(out_rows)
+    def _summarize_group(
+        src_rows: Sequence[Dict[str, Any]],
+        group_name: str,
+        keys: Sequence[Any],
+        extractor,
+        out_name: str,
+        extra_cols: Sequence[str] = (),
+    ) -> None:
+        out_rows: List[Dict[str, Any]] = []
+        for m in METHOD_ORDER:
+            for k in keys:
+                sub = [r for r in src_rows if r.get("method_name") == m and extractor(r) == k]
+                if not sub:
+                    continue
+                entry: Dict[str, Any] = {"Method": m, group_name: k, "N": len(sub)}
+                for col in (*metric_cols, *extra_cols):
+                    vals = [_as_float(r.get(col)) for r in sub]
+                    vals = [v for v in vals if np.isfinite(v)]
+                    entry[f"{col}_mean"] = round(float(np.mean(vals)), 4) if vals else ""
+                    entry[f"{col}_std"] = round(float(np.std(vals)), 4) if vals else ""
+                out_rows.append(entry)
+        if out_rows:
+            with (tables_dir / out_name).open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=list(out_rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(out_rows)
+
+    vnir_swir_rows = [r for r in main_rows if r.get("scene_name") in VNIR_SWIR_SCENES]
+    c4_rows = [r for r in main_rows if int(float(r.get("msi_band_count", 0))) == 4]
+    r8_rows = [r for r in main_rows if int(float(r.get("downsampling_ratio", 0))) == 8]
+    r8_vnir_swir_rows = [r for r in vnir_swir_rows if int(float(r.get("downsampling_ratio", 0))) == 8]
+
+    # 1. Exact per-(r, c) operating-point breakdowns (all 5 scenes & VNIR-SWIR 2-scene balanced)
+    _summarize_group(
+        main_rows,
+        "rc_pair",
+        [f"r{r}_c{c}" for r, c in rc_order],
+        lambda r: f"r{int(float(r.get('downsampling_ratio', 0)))}_c{int(float(r.get('msi_band_count', 0)))}",
+        "table_by_rc_summary.csv",
+    )
+    _summarize_group(
+        vnir_swir_rows,
+        "rc_pair",
+        [f"r{r}_c{c}" for r, c in rc_order],
+        lambda r: f"r{int(float(r.get('downsampling_ratio', 0)))}_c{int(float(r.get('msi_band_count', 0)))}",
+        "table_by_rc_vnir_swir_2scenes.csv",
+    )
+
+    # 2. Controlled 1D spatial slice: r in {4, 8, 16, 32} at fixed c=4 (all 5 scenes, 50 cases/pt)
+    _summarize_group(
+        c4_rows,
+        "downsampling_ratio",
+        [4, 8, 16, 32],
+        lambda r: int(float(r.get("downsampling_ratio", 0))),
+        "table_by_ratio_c4_summary.csv",
+    )
+
+    # 3. Controlled 1D spectral slice: c in {3, 4, 8, 16} at fixed r=8 (VNIR-SWIR 2-scene balanced + all valid)
+    _summarize_group(
+        r8_vnir_swir_rows,
+        "msi_band_count",
+        [3, 4, 8, 16],
+        lambda r: int(float(r.get("msi_band_count", 0))),
+        "table_by_bands_r8_vnir_swir_summary.csv",
+    )
+    _summarize_group(
+        r8_rows,
+        "msi_band_count",
+        [3, 4, 8, 16],
+        lambda r: int(float(r.get("msi_band_count", 0))),
+        "table_by_bands_r8_all_valid_summary.csv",
+    )
+
+    # 4. Per-scene (with efficiency) and per-PSF full-metric breakdowns
+    _summarize_group(
+        main_rows,
+        "scene_name",
+        ["dc_mall", "ksc", "pavia_university", "pavia_center", "botswana"],
+        lambda r: str(r.get("scene_name", "")),
+        "table_per_scene_full_metrics.csv",
+        extra_cols=("training_time_sec", "inference_time_sec", "gpu_peak_memory_mb"),
+    )
+    _summarize_group(
+        main_rows,
+        "psf_name",
+        ALL_10_PSFS,
+        lambda r: str(r.get("psf_name", "")),
+        "table_by_psf_full_metrics.csv",
+    )
 
 
-def plot_psfs_and_srfs_v02(figures_dir: Path) -> None:
-    """Plot corrected v0.2 10-PSF grid (`PSFs_v02.pdf`) and physical SRFs (`SRFs_v02.pdf`)."""
+def plot_psfs_and_srfs(figures_dir: Path) -> None:
+    """Plot publication-ready 10-PSF gallery (`PSFs.pdf`) and physical SRFs (`SRFs.pdf`)."""
     figures_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. PSFs_v02.pdf
-    fig, axes = plt.subplots(2, 5, figsize=(13.5, 5.4))
+    # 1. PSFs.pdf
+    fig, axes = plt.subplots(2, 5, figsize=(13.5, 5.2))
     for idx, psf_name in enumerate(ALL_10_PSFS):
         ax = axes[idx // 5, idx % 5]
         kernel = make_psf(psf_name, sigma=3.4, kernel_radius=7, legacy_v1=False)
         im = ax.imshow(kernel, cmap="viridis")
-        ax.set_title(PSF_DISPLAY_PLAIN[psf_name], fontsize=10, fontweight="bold")
+        ax.set_title(PSF_DISPLAY_PLAIN[psf_name], fontsize=11, fontweight="bold")
         ax.set_xticks([])
         ax.set_yticks([])
-        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        cbar.ax.tick_params(labelsize=8)
     fig.tight_layout()
-    fig.savefig(figures_dir / "PSFs_v02.pdf", bbox_inches="tight")
+    fig.savefig(figures_dir / "PSFs.pdf", bbox_inches="tight")
     plt.close(fig)
 
-    # 2. SRFs_v02.pdf
+    # 2. SRFs.pdf
     dc_wl = resolve_scene_wavelengths(191, scene_name="dc_mall")
     assert dc_wl is not None
-    fig, axes = plt.subplots(2, 2, figsize=(12.5, 6.8))
+    fig, axes = plt.subplots(2, 2, figsize=(12.2, 6.6))
     sensor_titles = {
-        3: "IKONOS 3-Band RGB (421-729 nm)",
-        4: "IKONOS 4-Band RGB+NIR (421-893 nm)",
-        8: "WorldView-2 8-Band VNIR (396-1043 nm)",
-        16: "WorldView-3 16-Band VNIR+SWIR (397-2373 nm)",
+        3: "IKONOS 3-Band RGB (421–729 nm)",
+        4: "IKONOS 4-Band RGB+NIR (421–893 nm)",
+        8: "WorldView-2 8-Band VNIR (396–1043 nm)",
+        16: "WorldView-3 16-Band VNIR+SWIR (397–2373 nm)",
     }
     for ax, c in zip(axes.flat, (3, 4, 8, 16)):
         specs = get_srf_band_specs(c)
@@ -701,17 +798,18 @@ def plot_psfs_and_srfs_v02(figures_dir: Path) -> None:
             min_coverage=0.80,
         )
         for b in range(c):
-            ax.plot(dc_wl, srf[b], linewidth=1.5)
-        ax.axvspan(430.0, 860.0, color="#9ecae1", alpha=0.22, label="Pavia U/C (430-860 nm)")
-        ax.axvline(447.2, color="#de2d26", linestyle="--", linewidth=1.1, label="Botswana min (447 nm)")
-        ax.set_title(sensor_titles[c], fontsize=10, fontweight="bold")
-        ax.set_xlabel("Wavelength (nm)")
-        ax.set_ylabel("Normalized Response")
+            ax.plot(dc_wl, srf[b], linewidth=1.6)
+        ax.axvspan(430.0, 860.0, color="#9ecae1", alpha=0.22, label="ROSIS Pavia U/C (430–860 nm)")
+        ax.axvline(447.2, color="#de2d26", linestyle="--", linewidth=1.2, label="Hyperion Botswana min (447.2 nm)")
+        ax.set_title(sensor_titles[c], fontsize=11, fontweight="bold")
+        ax.set_xlabel("Wavelength (nm)", fontsize=10)
+        ax.set_ylabel("Normalized Response", fontsize=10)
+        ax.tick_params(labelsize=9)
         ax.grid(True, alpha=0.25)
-        if c == 3:
-            ax.legend(fontsize=8, loc="upper right")
-    fig.tight_layout()
-    fig.savefig(figures_dir / "SRFs_v02.pdf", bbox_inches="tight")
+    handles, labels = axes.flat[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", ncol=2, frameon=True, fontsize=10, bbox_to_anchor=(0.5, 1.02))
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
+    fig.savefig(figures_dir / "SRFs.pdf", bbox_inches="tight")
     plt.close(fig)
 
 
@@ -722,6 +820,7 @@ def plot_three_panel_robustness(
     ylabel: str,
     output_pdf_path: Path,
 ) -> None:
+    """Plot unconfounded 3-panel robustness figure: (a) 10 PSFs, (b) r at c=4, (c) c at r=8."""
     if not rows:
         return
 
@@ -735,12 +834,20 @@ def plot_three_panel_robustness(
     ratios = [4, 8, 16, 32]
     bands_list = [3, 4, 8, 16]
 
-    fig, axes = plt.subplots(1, 3, figsize=(16.0, 4.6))
+    c4_rows = [r for r in rows if int(float(r.get("msi_band_count", 0))) == 4]
+    r8_vnir_swir = [
+        r
+        for r in rows
+        if int(float(r.get("downsampling_ratio", 0))) == 8
+        and r.get("scene_name") in VNIR_SWIR_SCENES
+    ]
 
-    # Panel (a): Metric vs PSF
+    fig, axes = plt.subplots(1, 3, figsize=(15.6, 4.4))
+
+    # Panel (a): Metric vs 10 Optical PSFs (all 29 valid (scene, r, c) points per PSF)
     ax = axes[0]
     xs = np.arange(len(ordered_psfs))
-    for m in ALL_6_METHODS:
+    for m in METHOD_ORDER:
         means, stds = [], []
         for p in ordered_psfs:
             vals = [
@@ -759,25 +866,27 @@ def plot_three_panel_robustness(
             label=m,
             color=st["color"],
             marker=st["marker"],
-            linewidth=1.7,
+            markersize=5.5,
+            linewidth=1.8,
             capsize=2.5,
-            alpha=0.9,
+            alpha=0.92,
         )
     ax.set_xticks(xs)
-    ax.set_xticklabels([PSF_DISPLAY_PLAIN[p] for p in ordered_psfs], rotation=35, ha="right")
-    ax.set_ylabel(ylabel)
-    ax.set_title("(a) Across 10 Physical Optical PSFs", fontweight="bold")
+    ax.set_xticklabels([PSF_DISPLAY_PLAIN[p] for p in ordered_psfs], rotation=35, ha="right", fontsize=9.5)
+    ax.set_ylabel(ylabel, fontsize=10.5)
+    ax.set_title("(a) Across 10 Optical PSFs", fontweight="bold", fontsize=11)
+    ax.tick_params(axis="y", labelsize=9.5)
     ax.grid(True, alpha=0.28)
 
-    # Panel (b): Metric vs Spatial Downsampling Ratio r
+    # Panel (b): Controlled spatial scaling r in {4, 8, 16, 32} at fixed c=4 (all 5 scenes)
     ax = axes[1]
     xr = np.arange(len(ratios))
-    for m in ALL_6_METHODS:
+    for m in METHOD_ORDER:
         means, stds = [], []
         for r_val in ratios:
             vals = [
                 _as_float(r.get(metric))
-                for r in rows
+                for r in c4_rows
                 if r.get("method_name") == m and int(float(r.get("downsampling_ratio", 0))) == r_val
             ]
             vals = [v for v in vals if np.isfinite(v)]
@@ -791,25 +900,27 @@ def plot_three_panel_robustness(
             label=m,
             color=st["color"],
             marker=st["marker"],
-            linewidth=1.7,
+            markersize=5.5,
+            linewidth=1.8,
             capsize=2.5,
-            alpha=0.9,
+            alpha=0.92,
         )
     ax.set_xticks(xr)
-    ax.set_xticklabels([f"{rv}x" for rv in ratios])
-    ax.set_xlabel("Spatial Downsampling Factor r")
-    ax.set_title("(b) Across Spatial Ratio r", fontweight="bold")
+    ax.set_xticklabels([f"{rv}×" for rv in ratios], fontsize=9.5)
+    ax.set_xlabel("Spatial Downsampling Factor r", fontsize=10)
+    ax.set_title("(b) Spatial Ratio r (c = 4, 5 Scenes)", fontweight="bold", fontsize=11)
+    ax.tick_params(axis="y", labelsize=9.5)
     ax.grid(True, alpha=0.28)
 
-    # Panel (c): Metric vs MSI Band Count c
+    # Panel (c): Controlled spectral scaling c in {3, 4, 8, 16} at fixed r=8 (DC Mall & KSC)
     ax = axes[2]
     xc = np.arange(len(bands_list))
-    for m in ALL_6_METHODS:
+    for m in METHOD_ORDER:
         means, stds = [], []
         for c_val in bands_list:
             vals = [
                 _as_float(r.get(metric))
-                for r in rows
+                for r in r8_vnir_swir
                 if r.get("method_name") == m and int(float(r.get("msi_band_count", 0))) == c_val
             ]
             vals = [v for v in vals if np.isfinite(v)]
@@ -823,95 +934,29 @@ def plot_three_panel_robustness(
             label=m,
             color=st["color"],
             marker=st["marker"],
-            linewidth=1.7,
+            markersize=5.5,
+            linewidth=1.8,
             capsize=2.5,
-            alpha=0.9,
+            alpha=0.92,
         )
     ax.set_xticks(xc)
-    ax.set_xticklabels([str(cv) for cv in bands_list])
-    ax.set_xlabel("MSI Band Count c")
-    ax.set_title("(c) Across MSI Band Count c", fontweight="bold")
+    ax.set_xticklabels([str(cv) for cv in bands_list], fontsize=9.5)
+    ax.set_xlabel("MSI Band Count c", fontsize=10)
+    ax.set_title("(c) MSI Bands c (r = 8, DC Mall & KSC)", fontweight="bold", fontsize=11)
+    ax.tick_params(axis="y", labelsize=9.5)
     ax.grid(True, alpha=0.28)
-    ax.legend(fontsize=8.5, loc="best")
 
-    fig.tight_layout()
-    output_pdf_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_pdf_path, bbox_inches="tight")
-    plt.close(fig)
-
-
-def plot_matched_vs_mismatched_psf(
-    main_rows: Sequence[Dict[str, Any]],
-    diag_rows: Sequence[Dict[str, Any]],
-    output_pdf_path: Path,
-) -> None:
-    if not diag_rows:
-        return
-
-    anchor_main = [
-        r
-        for r in main_rows
-        if r.get("scene_name") in {"dc_mall", "pavia_university"}
-        and int(float(r.get("downsampling_ratio", 0))) == 8
-        and int(float(r.get("msi_band_count", 0))) == 4
-        and r.get("method_name") in set(PSF_DEPENDENT_METHODS)
-    ]
-
-    fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.8))
-    xs = np.arange(len(ALL_10_PSFS))
-
-    for ax, (metric, ylabel, title) in zip(
-        axes,
-        [
-            ("PSNR", "PSNR (dB, higher is better)", "(a) PSNR: Matched System PSF vs. Optics-Only PSF"),
-            ("SAM", "SAM (deg, lower is better)", "(b) SAM: Matched System PSF vs. Optics-Only PSF"),
-        ],
-    ):
-        for m in ("MIAE", "SSSR", "SDP", "C2FF"):
-            st = METHOD_STYLE[m]
-            sys_vals, opt_vals = [], []
-            for p in ALL_10_PSFS:
-                vs = [
-                    _as_float(r.get(metric))
-                    for r in anchor_main
-                    if r.get("method_name") == m and r.get("psf_name") == p
-                ]
-                vo = [
-                    _as_float(r.get(metric))
-                    for r in diag_rows
-                    if r.get("method_name") == m and r.get("psf_name") == p
-                ]
-                vs = [v for v in vs if np.isfinite(v)]
-                vo = [v for v in vo if np.isfinite(v)]
-                sys_vals.append(float(np.mean(vs)) if vs else np.nan)
-                opt_vals.append(float(np.mean(vo)) if vo else np.nan)
-
-            ax.plot(
-                xs,
-                sys_vals,
-                color=st["color"],
-                marker=st["marker"],
-                linestyle="-",
-                linewidth=1.8,
-                label=f"{m} (System K=P*B_r)",
-            )
-            ax.plot(
-                xs,
-                opt_vals,
-                color=st["color"],
-                marker=st["marker"],
-                linestyle="--",
-                linewidth=1.3,
-                alpha=0.75,
-                label=f"{m} (Optics P only)",
-            )
-        ax.set_xticks(xs)
-        ax.set_xticklabels([PSF_DISPLAY_PLAIN[p] for p in ALL_10_PSFS], rotation=35, ha="right")
-        ax.set_ylabel(ylabel)
-        ax.set_title(title, fontweight="bold", fontsize=10)
-        ax.grid(True, alpha=0.28)
-    axes[1].legend(fontsize=7.5, ncol=2, loc="best")
-    fig.tight_layout()
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        ncol=len(METHOD_ORDER),
+        frameon=True,
+        fontsize=10,
+        bbox_to_anchor=(0.5, 1.04),
+    )
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.93))
     output_pdf_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_pdf_path, bbox_inches="tight")
     plt.close(fig)
@@ -969,8 +1014,10 @@ def run_full_cpu_scoring_and_plotting(
     drive_root: Path,
     *,
     force_rescore: bool = False,
+    include_legacy_v1_metrics: bool = False,
+    num_workers: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """End-to-end offline CPU scoring, table generation, and PDF plotting."""
+    """End-to-end offline CPU scoring, table generation, and vector PDF plotting."""
     hb_root = drive_root / "HyperBench_v0.2"
     results_dir = hb_root / "results"
     scored_dir = results_dir / "scored_csv"
@@ -979,48 +1026,72 @@ def run_full_cpu_scoring_and_plotting(
 
     jobs = build_all_phase1_jobs(drive_root=drive_root, include_diag_suite=False)
     main_rows: List[Dict[str, Any]] = []
-    diag_rows: List[Dict[str, Any]] = []
 
-    for job in jobs:
+    avail_bytes = _available_ram_bytes()
+    ram_str = f"{avail_bytes / (1024**3):.1f} GB avail" if avail_bytes else "unknown RAM"
+    worker_desc = f"{num_workers} fixed" if (num_workers is not None and num_workers > 0) else "auto RAM-aware"
+    print(
+        f"Scoring {len(jobs)} jobs (1,740 cases) on CPU "
+        f"(vCPUs={os.cpu_count()}, {ram_str}, threads={worker_desc}, "
+        f"legacy_v1={include_legacy_v1_metrics}, tgrs_split=True)...",
+        flush=True,
+    )
+    t_all = time.perf_counter()
+
+    for idx, job in enumerate(jobs, start=1):
         suite = job["suite_name"]
         out_csv = scored_dir / suite / f"{job['scene_name']}__{job['method_name']}.csv"
-        rows = score_one_job(
+        t_job = time.perf_counter()
+        rows, used_w, from_cache = score_one_job(
             job,
             out_csv,
-            include_legacy_v1_metrics=True,
-            include_tgrs_split_metrics=(suite == "main_v02"),
+            include_legacy_v1_metrics=include_legacy_v1_metrics,
+            include_tgrs_split_metrics=True,
             force_rescore=force_rescore,
+            num_workers=num_workers,
         )
-        if suite == "main_v02":
-            main_rows.extend(rows)
-        else:
-            diag_rows.extend(rows)
+        dt_job = time.perf_counter() - t_job
+        main_rows.extend(rows)
 
+        psnr_vals = [_as_float(r.get("PSNR")) for r in rows]
+        psnr_vals = [v for v in psnr_vals if np.isfinite(v)]
+        sam_vals = [_as_float(r.get("SAM")) for r in rows]
+        sam_vals = [v for v in sam_vals if np.isfinite(v)]
+        m_psnr = float(np.mean(psnr_vals)) if psnr_vals else float("nan")
+        m_sam = float(np.mean(sam_vals)) if sam_vals else float("nan")
+
+        elapsed = time.perf_counter() - t_all
+        eta = (elapsed / idx) * (len(jobs) - idx)
+        mode_tag = "cached" if from_cache else f"{used_w}T"
+        print(
+            f"  [{idx:02d}/{len(jobs)}] {job['scene_name']:<16s} x {job['method_name']:<12s} | "
+            f"{len(rows):2d}/{int(job['expected_cases']):2d} ({mode_tag:<6s}) | "
+            f"PSNR={m_psnr:5.2f} dB, SAM={m_sam:4.2f} deg | "
+            f"{dt_job:5.1f}s | ETA={_fmt_duration(eta)}",
+            flush=True,
+        )
+
+    print("\nConsolidating CSVs, LaTeX tables, and vector PDF figures...", flush=True)
     write_consolidated_csv(main_rows, results_dir / "hyperbench_v02_main_all_runs.csv")
-    if diag_rows:
-        write_consolidated_csv(diag_rows, results_dir / "hyperbench_v02_diag_optics_mismatch_runs.csv")
     write_tgrs_phase2_summary(
         main_rows,
         results_dir / "tgrs_phase2_unsupervised_5scenes_test_split_summary.csv",
     )
 
-    # Always generate PSFs_v02.pdf and SRFs_v02.pdf
-    plot_psfs_and_srfs_v02(figures_dir)
+    # Generate publication-clean PSFs.pdf and SRFs.pdf
+    plot_psfs_and_srfs(figures_dir)
 
     if main_rows:
         all_5_scenes = list(SCENES_REGISTRY.keys())
-        v1_4_scenes = [
-            s for s, m in SCENES_REGISTRY.items() if m["in_v1_4scene_subset"]
-        ]
 
         generate_psf_latex_table(
             main_rows,
             metric="PSNR",
             higher_is_better=True,
-            methods=["MIAE", "C2FF", "SDP", "SSSR", "SpectraLift", "SpectraMorph"],
+            methods=METHOD_ORDER,
             scenes_filter=all_5_scenes,
-            caption="Mean PSNR (dB; higher is better) per (method, PSF) across all five scenes and valid physical operating points in HyperBench v0.2.",
-            label="tab:psf-psnr-v02",
+            caption="Mean PSNR (dB; higher is better) per (method, PSF) across all five benchmark scenes and physically valid operating points in HyperBench (29 measurements per cell). Best PSNR per row in \\textbf{bold}.",
+            label="tab:psf-psnr",
             output_tex_path=tables_dir / "table_psf_psnr_5scenes.tex",
             output_csv_path=tables_dir / "table_psf_psnr_5scenes.csv",
         )
@@ -1028,47 +1099,12 @@ def run_full_cpu_scoring_and_plotting(
             main_rows,
             metric="SAM",
             higher_is_better=False,
-            methods=["MIAE", "C2FF", "SDP", "SSSR", "SpectraLift", "SpectraMorph"],
+            methods=METHOD_ORDER,
             scenes_filter=all_5_scenes,
-            caption="Mean SAM (degrees; lower is better) per (method, PSF) across all five scenes and valid physical operating points in HyperBench v0.2.",
-            label="tab:psf-sam-v02",
+            caption="Mean SAM (degrees; lower is better) per (method, PSF) across all five benchmark scenes and physically valid operating points in HyperBench (29 measurements per cell). Best SAM per row in \\textbf{bold}.",
+            label="tab:psf-sam",
             output_tex_path=tables_dir / "table_psf_sam_5scenes.tex",
             output_csv_path=tables_dir / "table_psf_sam_5scenes.csv",
-        )
-        generate_psf_latex_table(
-            main_rows,
-            metric="PSNR",
-            higher_is_better=True,
-            methods=["MIAE", "C2FF", "SDP", "SSSR", "SpectraLift", "SpectraMorph"],
-            scenes_filter=v1_4_scenes,
-            caption="Mean PSNR (dB) per (method, PSF) on the four-scene subset (DC Mall, Pavia U, Pavia C, Botswana).",
-            label="tab:psf-psnr-4scenes",
-            output_tex_path=tables_dir / "table_psf_psnr_4scenes_v1subset.tex",
-            output_csv_path=tables_dir / "table_psf_psnr_4scenes_v1subset.csv",
-        )
-        generate_psf_latex_table(
-            main_rows,
-            metric="SAM",
-            higher_is_better=False,
-            methods=["MIAE", "C2FF", "SDP", "SSSR", "SpectraLift", "SpectraMorph"],
-            scenes_filter=v1_4_scenes,
-            caption="Mean SAM (degrees) per (method, PSF) on the four-scene subset (DC Mall, Pavia U, Pavia C, Botswana).",
-            label="tab:psf-sam-4scenes",
-            output_tex_path=tables_dir / "table_psf_sam_4scenes_v1subset.tex",
-            output_csv_path=tables_dir / "table_psf_sam_4scenes_v1subset.csv",
-        )
-
-        plot_three_panel_robustness(
-            main_rows,
-            metric="PSNR",
-            ylabel="PSNR (dB)",
-            output_pdf_path=figures_dir / "fig_robustness_psnr_v02.pdf",
-        )
-        plot_three_panel_robustness(
-            main_rows,
-            metric="SAM",
-            ylabel="SAM (degrees)",
-            output_pdf_path=figures_dir / "fig_robustness_sam_v02.pdf",
         )
         generate_efficiency_table(
             main_rows,
@@ -1076,26 +1112,27 @@ def run_full_cpu_scoring_and_plotting(
             output_csv_path=tables_dir / "table_efficiency_summary.csv",
         )
         generate_igarss_tables(main_rows, tables_dir)
-        write_v1_vs_v2_bridge_summary(main_rows, results_dir / "v1_vs_v2_metric_bridge_summary.csv")
+        write_axis_breakdown_csvs(main_rows, tables_dir)
 
-    if main_rows and diag_rows:
-        generate_matched_vs_mismatched_table(
+        plot_three_panel_robustness(
             main_rows,
-            diag_rows,
-            output_tex_path=tables_dir / "table_matched_vs_mismatched_psf_ablation.tex",
-            output_csv_path=tables_dir / "table_matched_vs_mismatched_psf_ablation.csv",
+            metric="PSNR",
+            ylabel="PSNR (dB)",
+            output_pdf_path=figures_dir / "fig_robustness_psnr.pdf",
         )
-        plot_matched_vs_mismatched_psf(
+        plot_three_panel_robustness(
             main_rows,
-            diag_rows,
-            output_pdf_path=figures_dir / "fig_matched_vs_mismatched_psf_v02.pdf",
+            metric="SAM",
+            ylabel="SAM (degrees)",
+            output_pdf_path=figures_dir / "fig_robustness_sam.pdf",
         )
 
+    total_sec = time.perf_counter() - t_all
+    print(f"\nAll CPU scoring & paper artifacts completed in {_fmt_duration(total_sec)}!", flush=True)
     return {
         "scored_main_rows": len(main_rows),
-        "scored_diag_rows": len(diag_rows),
         "expected_main_rows": 1740,
-        "expected_diag_rows": 0,
+        "elapsed_seconds": round(total_sec, 1),
         "results_dir": str(results_dir),
         "tables_dir": str(tables_dir),
         "figures_dir": str(figures_dir),
@@ -1103,11 +1140,12 @@ def run_full_cpu_scoring_and_plotting(
 
 
 __all__ = [
+    "generate_efficiency_table",
     "generate_igarss_tables",
-    "plot_matched_vs_mismatched_psf",
-    "plot_psfs_and_srfs_v02",
+    "generate_psf_latex_table",
+    "plot_psfs_and_srfs",
     "plot_three_panel_robustness",
     "run_full_cpu_scoring_and_plotting",
     "score_one_job",
-    "write_v1_vs_v2_bridge_summary",
+    "write_axis_breakdown_csvs",
 ]
