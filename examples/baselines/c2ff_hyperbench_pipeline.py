@@ -161,16 +161,37 @@ def init_weights_kaiming(module: nn.Module) -> None:
 
 
 def partition_srf_band_groups(srf_np: np.ndarray, ms_band: int, hs_band: int) -> list[np.ndarray]:
-    """Partition `0..hs_band-1` into `ms_band` disjoint groups by maximum SRF response."""
-    arr = np.asarray(srf_np, dtype=np.float32)
+    """Partition `0..hs_band-1` into `ms_band` disjoint groups by maximum SRF response.
+
+    For hyperspectral bands where all MSI SRF rows underflow in float32 (e.g., SWIR
+    bands outside a VNIR-only IKONOS 3/4-band sensor or inside wide inter-band SWIR
+    gaps), raw `np.argmax` would break all-zero ties in favor of index 0 (Blue).
+    Instead, underflowed columns are assigned to the spectrally nearest active MSI
+    band by distance to each active MSI band's peak HS band index.
+    """
+    arr = np.asarray(srf_np, dtype=np.float64)
     if arr.shape == (ms_band, hs_band):
-        max_ms_per_hs = np.argmax(arr, axis=0)
+        srf_mh = arr
     elif arr.shape == (hs_band, ms_band):
-        max_ms_per_hs = np.argmax(arr, axis=1)
+        srf_mh = arr.T
     else:
         raise ValueError(
             f"Expected SRF shape ({ms_band}, {hs_band}) or ({hs_band}, {ms_band}), got {arr.shape}."
         )
+
+    max_ms_per_hs = np.argmax(srf_mh, axis=0)
+    col_max = np.max(srf_mh, axis=0)
+    underflow_cols = np.where(col_max <= 1e-38)[0]
+    if underflow_cols.size > 0:
+        row_max = np.max(srf_mh, axis=1)
+        active_ms = np.where(row_max > 0.0)[0]
+        if active_ms.size > 0:
+            peak_hs_idx = np.argmax(srf_mh[active_ms], axis=1).astype(np.float64)
+            dists = np.abs(
+                underflow_cols[:, None].astype(np.float64) - peak_hs_idx[None, :]
+            )
+            max_ms_per_hs[underflow_cols] = active_ms[np.argmin(dists, axis=1)]
+
     return [np.where(max_ms_per_hs == i)[0].astype(np.int64) for i in range(ms_band)]
 
 

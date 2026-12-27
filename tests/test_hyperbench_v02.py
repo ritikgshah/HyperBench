@@ -172,6 +172,91 @@ def test_scene_wavelength_registry_and_srf_coverage_rules():
             check_srf_wavelength_coverage(bots_wl, get_srf_band_specs(c))
 
 
+def test_hydice_dc_mall_prism_wavelengths_match_calibration_landmarks():
+    """Verify DC Mall uses exact nonlinear HYDICE prism dispersion, not a linear ramp."""
+    from hyperbench.degradations.srf import build_gaussian_srf
+
+    dc_wl = resolve_scene_wavelengths(191, scene_name="dc_mall")
+    assert dc_wl is not None and dc_wl.shape == (191,)
+    assert np.all(np.diff(dc_wl) > 0.0)
+
+    # Purdue MultiSpec HYDICE calibration landmarks (0-based indices into 191-band cube)
+    assert float(dc_wl[0]) == pytest.approx(401.288, abs=1e-2)
+    assert float(dc_wl[21]) == pytest.approx(480.298, abs=1e-2)    # IKONOS Blue
+    assert float(dc_wl[35]) == pytest.approx(553.547, abs=1e-2)    # IKONOS Green
+    assert float(dc_wl[50]) == pytest.approx(666.745, abs=1e-2)    # IKONOS Red
+    assert float(dc_wl[63]) == pytest.approx(806.177, abs=1e-2)    # IKONOS NIR
+    assert float(dc_wl[101]) == pytest.approx(1350.55, abs=5e-2)   # before 1.4 um gap
+    assert float(dc_wl[102]) == pytest.approx(1421.14, abs=5e-2)   # after 1.4 um gap
+    assert float(dc_wl[132]) == pytest.approx(1802.93, abs=5e-2)   # before 1.9 um gap
+    assert float(dc_wl[133]) == pytest.approx(1937.15, abs=5e-2)   # after 1.9 um gap
+    assert float(dc_wl[-1]) == pytest.approx(2473.16, abs=5e-2)
+
+    # Under physical prism wavelengths, IKONOS c=4 Blue/Green/Red/NIR must peak near bands 21, 35, 50, 63
+    srf4, _ = build_gaussian_srf(
+        num_hsi_bands=191,
+        band_specs=get_srf_band_specs(4),
+        scene_name="dc_mall",
+        wavelength_mode="physical",
+    )
+    peaks = np.argmax(srf4, axis=1)
+    assert abs(int(peaks[0]) - 21) <= 1
+    assert abs(int(peaks[1]) - 35) <= 1
+    assert abs(int(peaks[2]) - 50) <= 1
+    assert abs(int(peaks[3]) - 63) <= 1
+
+
+def test_c2ff_partition_srf_band_groups_handles_float32_underflow():
+    """Verify C2FF assigns float32-underflowed SWIR bands to the nearest MSI band, not Blue (0)."""
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    examples_dir = str(repo_root / "examples")
+    if examples_dir not in sys.path:
+        sys.path.insert(0, examples_dir)
+
+    from baselines.c2ff_hyperbench_pipeline import partition_srf_band_groups
+    from hyperbench.degradations.srf import build_gaussian_srf
+
+    for scene_name, n_bands in (("dc_mall", 191), ("ksc", 176), ("botswana", 145)):
+        # IKONOS c=4: SWIR bands > 1350 nm underflow to exact 0.0 in float32 and must route to NIR (idx 3)
+        srf4, _ = build_gaussian_srf(
+            num_hsi_bands=n_bands,
+            band_specs=get_srf_band_specs(4),
+            scene_name=scene_name,
+            wavelength_mode="physical",
+        )
+        groups4 = partition_srf_band_groups(srf4, ms_band=4, hs_band=n_bands)
+        assert sum(len(g) for g in groups4) == n_bands
+        assert (n_bands - 1) in groups4[3]
+        assert (n_bands - 1) not in groups4[0]
+        assert len(groups4[0]) < 35, f"{scene_name} Blue group unexpectedly captured SWIR bands: {len(groups4[0])}"
+
+        # IKONOS c=3: SWIR bands must route to Red (idx 2), not Blue (idx 0)
+        srf3, _ = build_gaussian_srf(
+            num_hsi_bands=n_bands,
+            band_specs=get_srf_band_specs(3),
+            scene_name=scene_name,
+            wavelength_mode="physical",
+        )
+        groups3 = partition_srf_band_groups(srf3, ms_band=3, hs_band=n_bands)
+        assert sum(len(g) for g in groups3) == n_bands
+        assert (n_bands - 1) in groups3[2]
+        assert (n_bands - 1) not in groups3[0]
+
+    # WV-3 c=16 on DC Mall: 1.94 um inter-SWIR gap must route to SWIR-4/SWIR-5 (idx 11/12), not Coastal Blue (0)
+    srf16, _ = build_gaussian_srf(
+        num_hsi_bands=191,
+        band_specs=get_srf_band_specs(16),
+        scene_name="dc_mall",
+        wavelength_mode="physical",
+    )
+    groups16 = partition_srf_band_groups(srf16, ms_band=16, hs_band=191)
+    assert sum(len(g) for g in groups16) == 191
+    assert 133 not in groups16[0]
+    assert (133 in groups16[11]) or (133 in groups16[12])
+
+
 # ---------------------------------------------------------------------------
 # 4. Vectorized Float Metrics Fixes
 # ---------------------------------------------------------------------------

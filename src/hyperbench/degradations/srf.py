@@ -52,25 +52,65 @@ def _build_hyperion_botswana_wavelengths() -> Array:
     return all_242[indices_0based].astype(np.float32)
 
 
-def _build_hydice_dc_mall_wavelengths() -> Array:
-    """Return the 191 retained HYDICE band centers (nm) for Washington DC Mall.
+_HYDICE_DC_MALL_191_WAVELENGTHS_NM: tuple[float, ...] = (
+    # Official August 23, 1995 HYDICE Washington DC Mall (Purdue MultiSpec dc.tif)
+    # Infrasil-SF1 refractive prism calibration table: 210 raw channels minus 19
+    # excised opaque/edge bands (1-based raw channels 103-106, 138-148, 207-210).
+    # 191-ch 1..10 (raw 1..10)
+    401.288, 404.590, 407.919, 411.279, 414.671, 418.100, 421.568, 425.078, 428.632, 432.235,
+    # 191-ch 11..20 (raw 11..20)
+    435.888, 439.595, 443.358, 447.182, 451.067, 455.019, 459.040, 463.134, 467.302, 471.550,
+    # 191-ch 21..30 (raw 21..30)
+    475.880, 480.298, 484.805, 489.406, 494.105, 498.906, 503.814, 508.832, 513.966, 519.221,
+    # 191-ch 31..40 (raw 31..40)
+    524.600, 530.109, 535.752, 541.537, 547.467, 553.547, 559.784, 566.183, 572.751, 579.491,
+    # 191-ch 41..50 (raw 41..50)
+    586.411, 593.518, 600.815, 608.309, 616.006, 623.912, 632.031, 640.368, 648.930, 657.721,
+    # 191-ch 51..60 (raw 51..60)
+    666.745, 676.005, 685.506, 695.249, 705.237, 715.473, 725.956, 736.686, 747.664, 758.887,
+    # 191-ch 61..70 (raw 61..70)
+    770.353, 782.060, 794.003, 806.177, 818.576, 831.195, 844.025, 857.059, 870.287, 883.702,
+    # 191-ch 71..80 (raw 71..80)
+    897.292, 911.048, 924.959, 939.015, 953.203, 967.514, 981.935, 996.454, 1011.06, 1025.75,
+    # 191-ch 81..90 (raw 81..90)
+    1040.51, 1055.31, 1070.16, 1085.06, 1099.97, 1114.90, 1129.85, 1144.79, 1159.73, 1174.65,
+    # 191-ch 91..100 (raw 91..100)
+    1189.55, 1204.42, 1219.26, 1234.06, 1248.82, 1263.53, 1278.19, 1292.78, 1307.32, 1321.80,
+    # 191-ch 101..102 (raw 101..102), omit raw 103..106, then 191-ch 103..110 (raw 107..114)
+    1336.21, 1350.55, 1421.14, 1435.03, 1448.84, 1462.57, 1476.21, 1489.78, 1503.26, 1516.67,
+    # 191-ch 111..120 (raw 115..124)
+    1529.99, 1543.22, 1556.38, 1569.46, 1582.44, 1595.35, 1608.19, 1620.93, 1633.61, 1646.20,
+    # 191-ch 121..130 (raw 125..134)
+    1658.70, 1671.14, 1683.49, 1695.77, 1707.97, 1720.10, 1732.15, 1744.12, 1756.03, 1767.86,
+    # 191-ch 131..133 (raw 135..137), omit raw 138..148, then 191-ch 134..140 (raw 149..155)
+    1779.62, 1791.31, 1802.93, 1937.15, 1947.92, 1958.64, 1969.29, 1979.89, 1990.43, 2000.91,
+    # 191-ch 141..150 (raw 156..165)
+    2011.34, 2021.71, 2032.02, 2042.28, 2052.49, 2062.64, 2072.74, 2082.79, 2092.79, 2102.74,
+    # 191-ch 151..160 (raw 166..175)
+    2112.64, 2122.49, 2132.29, 2142.04, 2151.74, 2161.40, 2171.00, 2180.57, 2190.08, 2199.55,
+    # 191-ch 161..170 (raw 176..185)
+    2208.98, 2218.36, 2227.70, 2237.00, 2246.26, 2255.47, 2264.63, 2273.76, 2282.84, 2291.89,
+    # 191-ch 171..180 (raw 186..195)
+    2300.90, 2309.86, 2318.79, 2327.67, 2336.53, 2345.34, 2354.11, 2362.84, 2371.54, 2380.21,
+    # 191-ch 181..190 (raw 196..205)
+    2388.83, 2397.42, 2405.97, 2414.49, 2422.98, 2431.42, 2439.84, 2448.22, 2456.57, 2464.88,
+    # 191-ch 191 (raw 206), omit raw 207..210
+    2473.16,
+)
 
-    HYDICE samples 210 contiguous channels from 400 to 2500 nm (~10 nm pitch);
-    19 opaque atmospheric water-absorption bands near ~1360-1450 nm and
-    ~1810-1950 nm are excised in the standard 191-band cube.
+
+def _build_hydice_dc_mall_wavelengths() -> Array:
+    """Return the exact 191 retained HYDICE band centers (nm) for Washington DC Mall.
+
+    HYDICE uses a nonlinear Infrasil-SF1 refractive prism spectrometer whose
+    channel spacing varies from ~3.3 nm in the blue (401.3 nm) to ~15.0 nm near
+    1130 nm and ~8.3 nm at 2473.2 nm. The standard Purdue MultiSpec 191-band
+    cube omits 19 raw channels: 103-106 (1.36-1.41 um), 138-148 (1.81-1.93 um),
+    and 207-210 (2.48-2.51 um).
     """
-    all_210 = np.linspace(400.0, 2475.0, 210, dtype=np.float64)
-    # Remove the 19 excised water-vapor absorption channels (9 around 1.4 um, 10 around 1.9 um)
-    keep = [
-        i
-        for i, wl in enumerate(all_210)
-        if not (1355.0 <= wl <= 1445.0) and not (1805.0 <= wl <= 1905.0)
-    ]
-    if len(keep) > 191:
-        keep = keep[:191]
-    elif len(keep) < 191:
-        return np.linspace(400.0, 2475.0, 191, dtype=np.float32)
-    return all_210[keep].astype(np.float32)
+    wl = np.asarray(_HYDICE_DC_MALL_191_WAVELENGTHS_NM, dtype=np.float32)
+    assert wl.shape == (191,)
+    return wl
 
 
 def _build_aviris_ksc_wavelengths() -> Array:

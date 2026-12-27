@@ -1139,11 +1139,14 @@ def run_full_cpu_scoring_and_plotting(
     }
 
 
+plot_psfs_and_srfs_v02 = plot_psfs_and_srfs
+
 __all__ = [
     "generate_efficiency_table",
     "generate_igarss_tables",
     "generate_psf_latex_table",
     "plot_psfs_and_srfs",
+    "plot_psfs_and_srfs_v02",
     "plot_three_panel_robustness",
     "run_full_cpu_scoring_and_plotting",
     "score_one_job",
