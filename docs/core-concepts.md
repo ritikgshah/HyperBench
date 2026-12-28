@@ -60,11 +60,18 @@ Key properties of HyperBench v0.2's spatial forward model:
    constant or bright edge pixels.
 3. **Exact Sampling Phase:** Subsampling $\mathcal{S}_{r, o}$ samples every $r$-th
    pixel starting at the detector footprint center `sampling_offset = r // 2`.
-4. **Operator Consistency for Methods:** By default (`psf_given_to_methods="system"`),
-   HyperBench passes the exact composed system PSF $\mathbf{K}$ (plus `optics_psf`,
-   `system_psf`, and `sampling_offset` in `metadata`) so physics-based methods use the
-   identical linear operator applied during synthesis. Set `psf_given_to_methods="optics"`
-   to study deliberate kernel-mismatch robustness.
+4. **Operator-Access Control for Methods (`psf_given_to_methods`):**
+   - `"system"` *(default, non-blind)*: HyperBench passes the exact composed system PSF
+     $\mathbf{K}$ (plus `optics_psf`, `system_psf`, and `sampling_offset` in `metadata`)
+     so physics-based methods invert the identical linear operator applied during synthesis.
+   - `"optics"` *(kernel-mismatch stress test)*: Passes only $P_{\text{optics}}$, omitting
+     detector pixel integration $B_r$.
+   - `"none"` *(alias `"blind"`, operational PSF-blind)*: Strictly sets `inputs.psf = None`
+     and strips `optics_psf`, `system_psf`, `sampling_offset`, `psf_name`, `psf_sigma`,
+     and `psf_kernel_radius` from `inputs.metadata`, handing every method strictly
+     `(HR_MSI, LR_HSI, srf)` while still synthesizing `LR_HSI` with the true optical and
+     detector system PSF $\mathbf{K}$. Prepared input caches are directly reusable across
+     non-blind and PSF-blind runs for exact paired comparison.
 
 *(Legacy v0.1 behavior — zero-padded optical PSF convolution + `cv2.INTER_AREA` — is
 preserved via `downsample_mode="area"` for v0.1 $\to$ v0.2 bridge comparisons.)*

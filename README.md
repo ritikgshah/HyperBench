@@ -27,13 +27,17 @@ decoupled via a simple `run_pipeline(...)` contract.
 
 > **New in v0.2.0:** Physically consistent optical PSFs across all 10 named families,
 > explicit detector-integrated system PSF composition ($K = P_{\text{optics}} \circledast B_r$)
-> with symmetric padding and exact sampling phase, physical scene wavelength registry
-> with $\ge 80\%$ SRF spectral coverage gating, native float64 metrics (exact $100/r$
-> ERGAS, unquantized PSNR/SSIM, masked float64 SAM), crash-safe CPU/GPU split CLI
-> (`hyperbench prepare`, `hyperbench run`, `hyperbench score`), MATLAB v7.3 (HDF5)
-> loading, and **6 complete public research-model integrations** (`SpectraLift`,
-> `SpectraMorph`, `MIAE`, `C2FF`, `SDP`, `SSSR`). See [CHANGELOG.md](CHANGELOG.md) for
-> full details and migration notes from v0.1.0.
+> with symmetric padding and exact sampling phase, framework-enforced operator-access
+> modes (`psf_given_to_methods` = `"system"`, `"optics"`, or `"none"`/`"blind"` for
+> operational PSF-blind evaluation), physical scene wavelength registry (including exact
+> nonlinear 191-band HYDICE prism calibration at $401.3$–$2473.2$ nm) with $\ge 80\%$ SRF
+> spectral coverage gating, native float64 metrics (exact $100/r$ ERGAS, unquantized
+> PSNR/SSIM, masked float64 SAM), crash-safe CPU/GPU split CLI (`hyperbench prepare`,
+> `hyperbench run`, `hyperbench score`), MATLAB v7.3 (HDF5) loading, and **6 complete
+> public research-model integrations** (`SpectraLift`, `SpectraMorph`, `MIAE`, `C2FF`,
+> `SDP`, `SSSR`) supporting both non-blind and operational PSF-blind (`BlindNet`)
+> evaluation. See [CHANGELOG.md](CHANGELOG.md) for full details and migration notes from
+> v0.1.0.
 
 ---
 
@@ -49,7 +53,9 @@ HyperBench manages the complete evaluation lifecycle:
      optical PSFs $P_{\text{optics}}$, compose the full system PSF
      $K = P_{\text{optics}} \circledast B_r$ with the centered detector pixel footprint
      $B_r$, apply symmetric-padded 2D convolution, subsample at detector centers
-     (`offset = r // 2`), and add band-wise AWGN at `spatial_snr_db`.
+     (`offset = r // 2`), and add band-wise AWGN at `spatial_snr_db`. Control spatial
+     kernel disclosure via `psf_given_to_methods` (`"system"`, `"optics"`, or
+     `"none"`/`"blind"` to withhold all PSF and phase metadata).
    - **Spectral degradation (HR-MSI):** Map the scene's physical band-center wavelengths
      (nm) against built-in IKONOS (`c=3, 4`), WorldView-2 (`c=8`), WorldView-3 (`c=16`),
      or custom SRFs, enforce $\ge 80\%$ in-band spectral coverage per MSI channel, and

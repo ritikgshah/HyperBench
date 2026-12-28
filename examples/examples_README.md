@@ -9,14 +9,14 @@ cross-method evaluation.
 
 ## Included Methods (6 Unsupervised / Self-Supervised HSR Methods)
 
-| Method | Venue | Framework | Uses SRF? | Uses PSF? | Pipeline Module |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| **SpectraLift** | IEEE WHISPERS 2025 | TensorFlow | Yes | No (blind) | `examples/SpectraLift/spectralift_hyperbench_pipeline.py` |
-| **SpectraMorph** | IEEE ICASSP 2026 | TensorFlow | Yes | No (blind) | `examples/SpectraMorph/spectramorph_hyperbench_pipeline.py` |
-| **SSSR** | Scientific Reports 2024 | TensorFlow | No | Yes (`system_psf`) | `examples/baselines/sssr_hyperbench_pipeline.py` |
-| **C2FF (UMC2FF)** | IEEE GRSL 2023 | PyTorch | Yes | Yes (`system_psf`) | `examples/baselines/c2ff_hyperbench_pipeline.py` |
-| **MIAE** | IEEE TGRS 2022 | PyTorch | Yes | Yes (`system_psf`) | `examples/baselines/miae_hyperbench_pipeline.py` |
-| **SDP** | IEEE TGRS 2024 | PyTorch | Yes | Yes (`system_psf`) | `examples/baselines/sdp_hyperbench_pipeline.py` |
+| Method | Venue | Framework | Uses SRF? | PSF Handling (`"system"` / `"none"`) | Pipeline Module |
+| :--- | :--- | :---: | :---: | :--- | :--- |
+| **SpectraLift** | IEEE WHISPERS 2025 | TensorFlow | Yes | Inherently PSF-blind (both modes) | `examples/SpectraLift/spectralift_hyperbench_pipeline.py` |
+| **SpectraMorph** | IEEE ICASSP 2026 | TensorFlow | Yes | Inherently PSF-blind (both modes) | `examples/SpectraMorph/spectramorph_hyperbench_pipeline.py` |
+| **SSSR** | Scientific Reports 2024 | TensorFlow | No | Matched `system_psf` / assumed Gaussian (`ksize=r+1`) | `examples/baselines/sssr_hyperbench_pipeline.py` |
+| **C2FF (UMC2FF)** | IEEE GRSL 2023 | PyTorch | Yes | Matched `system_psf` / official `BlindNet` (`srf_psf_layer`) | `examples/baselines/c2ff_hyperbench_pipeline.py` |
+| **MIAE** | IEEE TGRS 2022 | PyTorch | Yes | Matched `system_psf` / official `BlindNet` (`blind.py`) | `examples/baselines/miae_hyperbench_pipeline.py` |
+| **SDP** | IEEE TGRS 2024 | PyTorch | Yes | Matched `system_psf` / official `BlindNet` (`blind.py`) | `examples/baselines/sdp_hyperbench_pipeline.py` |
 
 See [NOTICE](../NOTICE) for full paper references, official upstream repository URLs,
 and licensing notices for the four third-party baseline integrations (`SSSR`, `C2FF`,
@@ -113,23 +113,30 @@ python examples/baselines/miae_hyperbench_pipeline.py examples/baselines/configs
 
 ---
 
-## Reproducing the Full 5-Scene × 10-PSF × 6-Method Study (`1,740` Runs)
+## Reproducing the Dual-Protocol 5-Scene × 10-PSF × 6-Method Study
 
-`examples/baselines/study_protocol.py` defines the canonical HyperBench v0.2
-cross-method benchmark protocol:
+`examples/baselines/study_protocol.py` defines both canonical HyperBench v0.2
+cross-method benchmark protocols on identical pre-cached degraded inputs:
 
 - **5 Scenes:** Washington DC Mall (`70` cases), Kennedy Space Center (`70` cases),
   Pavia University (`50` cases), Pavia Centre (`50` cases), Botswana (`50` cases) $\to$
-  `290` valid cases per method (`1,740` reconstructions across all 6 methods).
+  `290` valid cases per method (`1,740` reconstructions across all 6 methods per protocol).
 - **10 Corrected Optical PSFs** (`sigma=3.4`, `kernel_radius=7`), composed into
   system PSFs $K = P_{\text{optics}} \circledast B_r$ with symmetric padding and
   detector-center sampling phase `offset = r // 2`.
-- **7 `(r, c)` Operating Points** with physical wavelengths and `min_srf_coverage=0.80`.
-- **6 Clean Method Shards (`1 Method = 1 Shard`):** Orchestrated via
+- **7 `(r, c)` Operating Points** with physical wavelengths (including exact 191-band
+  HYDICE prism calibration at $401.3$–$2473.2$ nm) and `min_srf_coverage=0.80`.
+- **Protocol A — Non-Blind Oracle-PSF (`--suite main_v02`, `psf_given_to_methods="system"`):**
+  6 clean method shards (`1 Method = 1 Shard`, `1,740` runs) supplying the exact composed
+  system PSF $K$ and sampling phase to PSF-dependent baselines (`SSSR`, `C2FF`, `MIAE`, `SDP`).
+- **Protocol B — Operational PSF-Blind / Known-SRF (`--suite main_psf_blind`, `psf_given_to_methods="none"`):**
+  4 PSF-dependent method shards (`1,160` new runs) where HyperBench strictly withholds
+  all PSF/phase fields (`psf=None`) so `MIAE`, `C2FF`, and `SDP` invoke their official
+  Stage-1 `BlindNet` spatial-kernel estimators (with the calibrated known SRF fixed) and
+  `SSSR` uses its official assumed Gaussian kernel, paired with the `580` inherently
+  PSF-blind `SpectraLift` and `SpectraMorph` runs for a full `1,740`-run operational
+  benchmark and paired Oracle-vs.-Blind comparison.
+- **Orchestration & Decoupled CPU Scoring:** Executed via
   `examples/baselines/run_colab_study.py` with fresh per-job OS subprocess isolation,
   clean pre-case GPU VRAM resets (`gpu_baseline_memory_mb = 0.0 MB`), and crash-safe
-  per-case resume.
-- **Decoupled CPU Scoring & Paper Artifact Generation:** Performed on CPU via
-  `examples/baselines/score_and_plot_study.py`, which computes native float64 metrics,
-  optional `V1_*` bridge metrics, summary CSVs, LaTeX tables, and publication-ready
-  robustness figures.
+  resume; scored offline on CPU via `examples/baselines/score_and_plot_study.py`.

@@ -23,7 +23,13 @@ public research-model integrations.
     border darkening, and subsampling uses centered detector sampling phase
     `sampling_offset = r // 2`.
   - Metadata exposes `optics_psf`, `system_psf`, `downsample_mode`,
-    `psf_given_to_methods`, and `sampling_offset` to every pipeline.
+    `psf_given_to_methods`, and `sampling_offset` to every pipeline when PSF disclosure
+    is enabled (`"system"` or `"optics"`).
+- **Framework-Enforced Operational PSF-Blind Mode (`psf_given_to_methods="none"` / `"blind"`):**
+  - Strictly sets `inputs.psf = None` and strips `optics_psf`, `system_psf`,
+    `sampling_offset`, `psf_name`, `psf_sigma`, and `psf_kernel_radius` from
+    `inputs.metadata` while synthesizing `LR_HSI` with the exact physical system PSF $K$
+    (and reusing pre-generated input caches cleanly across non-blind vs. PSF-blind runs).
 - **Physical Scene Wavelength Registry & SRF Coverage Gating (`wavelength_mode="physical"`):**
   - Built-in physical band-center wavelengths (nm) for Washington DC Mall (HYDICE,
     191 bands), Kennedy Space Center (AVIRIS, 176 bands), Botswana (EO-1 Hyperion,
@@ -67,8 +73,11 @@ public research-model integrations.
   - Updated `SpectraLift` and `SpectraMorph` integrations (fixing v0.1 cosine-restart
     off-by-one bug, CSP aspect-ratio bug, and GPU telemetry).
   - Added four published unsupervised HSR baseline integrations in `examples/baselines/`:
-    `MIAE`, `C2FF` (`UMC2FF`), `SDP`, and `SSSR`, plus canonical study orchestration
-    utilities (`study_protocol.py`, `run_shard_job.py`, `run_colab_study.py`,
+    `MIAE`, `C2FF` (`UMC2FF`), `SDP`, and `SSSR`—supporting both matched non-blind
+    (`system_psf`) and operational PSF-blind (`psf=None`) evaluation using official author
+    Stage-1 `BlindNet` spatial-kernel estimators (`MIAE`, `C2FF`, `SDP` with known SRF
+    fixed) and official assumed Gaussian fallback (`SSSR`), plus dual-protocol study
+    orchestration utilities (`study_protocol.py`, `run_shard_job.py`, `run_colab_study.py`,
     `score_and_plot_study.py`).
 - **Comprehensive Unit Test Suite (`tests/test_hyperbench_v02.py`):**
   - Verifies all 10 PSF invariants, symmetric boundary conservation, system-PSF forward
@@ -93,6 +102,15 @@ public research-model integrations.
   - `gabor`: Fixed Nyquist aliasing (`lambd=1.0`, `theta=0.0` collapsed to a Gaussian
     on integer grids) using `lambd=3.5`, `theta=pi/4`, and squared carrier modulation.
   - All 10 optical PSFs are now guaranteed finite, non-negative, and unit-sum.
+- **Exact HYDICE Washington DC Mall Nonlinear Prism Wavelength Calibration (`src/hyperbench/degradations/srf.py`):**
+  - Replaced linear `400.0–2475.0 nm` interpolation with the exact 191-band Purdue
+    MultiSpec HYDICE Infrasil-SF1 prism wavelength calibration table (`401.288–2473.16 nm`,
+    210 raw channels minus water-vapor/noisy bands `103–106`, `138–148`, `207–210`),
+    preventing a ~150–250 nm VNIR band-center shift on DC Mall.
+- **C2FF Spectral Band-Grouping Underflow Fix (`examples/baselines/c2ff_hyperbench_pipeline.py`):**
+  - Computed `partition_srf_band_groups()` assignment in log-space over physical
+    wavelengths so float32 Gaussian SRF underflow on distant SWIR bands never ties to
+    channel 0 (Blue).
 - **JSON Config Sweep Support:**
   - `load_benchmark_config` now coerces string keys in
     `downsample_ratio_to_spatial_snr_db` (e.g., `{"4": 35.0, "8": 30.0}` in JSON) to
