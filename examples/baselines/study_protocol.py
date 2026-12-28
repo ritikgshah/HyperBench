@@ -64,6 +64,13 @@ PSF_DEPENDENT_METHODS: List[str] = [
     "SDP",
 ]
 
+PSF_BLIND_SHARD_ORDER: List[str] = [
+    "SSSR",
+    "MIAE",
+    "C2FF",
+    "SDP",
+]
+
 SCENES_REGISTRY: Dict[str, Dict[str, Any]] = {
     "dc_mall": {
         "filename": "DC_data.mat",
@@ -159,12 +166,15 @@ def build_suite_benchmark_config(
     if suite_name == "main_v02":
         specs = main_v02_degradation_specs()
         psf_given = "system"
+    elif suite_name == "main_psf_blind":
+        specs = main_v02_degradation_specs()
+        psf_given = "none"
     elif suite_name == "diag_optics_mismatch":
         specs = diag_optics_mismatch_specs()
         psf_given = "optics"
     else:
         raise ValueError(
-            f"Unknown suite {suite_name!r}. Valid: ['main_v02', 'diag_optics_mismatch']"
+            f"Unknown suite {suite_name!r}. Valid: ['main_v02', 'main_psf_blind', 'diag_optics_mismatch']"
         )
 
     return BenchmarkConfig(
@@ -309,6 +319,56 @@ def build_all_phase1_jobs(
                     }
                 )
 
+    return jobs
+
+
+def build_psf_blind_jobs(
+    *,
+    drive_root: Union[str, Path],
+    scenes: Optional[Sequence[str]] = None,
+    methods: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Construct the 20 operational PSF-Blind / Known-SRF GPU jobs (`1,160` runs).
+
+    Reuses the exact same `cache_inputs/main_v02/<scene>` degraded `(LR_HSI, HR_MSI, SRF)`
+    cubes while HyperBench's runner enforces `psf_given_to_methods="none"` (withholding
+    both PSF and sub-pixel sampling_offset). `SpectraLift` and `SpectraMorph` are already
+    100% PSF-blind so their 580 `main_v02` runs are reused directly at scoring time.
+    """
+    root = Path(drive_root)
+    datasets_dir = root / "datasets"
+    hb_root = root / "HyperBench_v02"
+
+    target_scenes = list(scenes) if scenes is not None else list(SCENES_REGISTRY.keys())
+    target_methods = list(methods) if methods is not None else list(PSF_BLIND_SHARD_ORDER)
+    jobs: List[Dict[str, Any]] = []
+
+    for scene_name in target_scenes:
+        num_cases = int(SCENES_REGISTRY[scene_name]["expected_valid_main_cases"])
+        for method_name in target_methods:
+            job_id = f"main_psf_blind__{scene_name}__{method_name}"
+            jobs.append(
+                {
+                    "job_id": job_id,
+                    "suite_name": "main_psf_blind",
+                    "scene_name": scene_name,
+                    "method_name": method_name,
+                    "expected_cases": num_cases,
+                    "est_l4_seconds": estimate_job_l4_seconds(scene_name, method_name, num_cases),
+                    "datasets_dir": str(datasets_dir),
+                    "drive_cache_dir": str(hb_root / "cache_inputs" / "main_v02" / scene_name),
+                    "predictions_dir": str(
+                        hb_root / "predictions" / "main_psf_blind" / scene_name / method_name
+                    ),
+                    "timing_csv_path": str(
+                        hb_root
+                        / "results"
+                        / "raw_gpu_timings"
+                        / "main_psf_blind"
+                        / f"{scene_name}__{method_name}.csv"
+                    ),
+                }
+            )
     return jobs
 
 
@@ -489,10 +549,12 @@ __all__ = [
     "ALL_10_PSFS",
     "ALL_6_METHODS",
     "CANONICAL_SCENE_RUN_ORDER",
+    "PSF_BLIND_SHARD_ORDER",
     "PSF_DEPENDENT_METHODS",
     "SCENES_REGISTRY",
     "asdict",
     "build_all_phase1_jobs",
+    "build_psf_blind_jobs",
     "build_suite_benchmark_config",
     "diag_optics_mismatch_specs",
     "estimate_job_l4_seconds",

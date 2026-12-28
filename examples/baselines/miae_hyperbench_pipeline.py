@@ -394,6 +394,90 @@ def _extract_miae_gpu_patches(
     )
 
 
+def estimate_blind_psf_miae(
+    hsi_t: torch.Tensor,
+    msi_t: torch.Tensor,
+    srf_2d: torch.Tensor,
+    *,
+    ratio: int,
+    downsample_mode: str = "system",
+    sampling_offset: int = 0,
+    max_iter: int = 5000,
+    lr: float = 5e-5,
+) -> tuple[torch.Tensor, float, float]:
+    """Official `liuofficial/MIAE` Stage-1 `BlindNet` estimating PSF with known calibrated SRF fixed.
+
+    Matches `MIAE/blind.py` (`ker_size = 2 * ratio - 1`, uniform init `1 / ker_size^2`,
+    `Adam(lr=5e-5)`, `max_iter=5000`, L1 loss `sum(|Ylow - Zlow|)`, non-negative unit-sum
+    projection after every step). Returns `(psf_conv_11kk, elapsed_sec, final_mean_l1)`.
+    """
+    dev = hsi_t.device
+    _, hs_bands, h_lr, w_lr = hsi_t.shape
+    _, ms_bands, h_hr, w_hr = msi_t.shape
+    ker_size = max(3, 2 * int(ratio) - 1)
+    if ker_size % 2 == 0:
+        ker_size += 1
+
+    t0 = time.perf_counter()
+    # Known calibrated SRF projection of LR_HSI (clamped to [0, 1] per BlindNet.forward)
+    srf_4d = srf_2d.view(ms_bands, hs_bands, 1, 1)
+    y_low = torch.clamp(F.conv2d(hsi_t, srf_4d, None), 0.0, 1.0).detach()
+
+    # Pre-pad and crop HR_MSI once so each BlindNet step is a single fused strided conv2d
+    pad_top = ker_size // 2
+    pad_bottom = ker_size - 1 - pad_top
+    pad_left = ker_size // 2
+    pad_right = ker_size - 1 - pad_left
+    msi_bc = msi_t.contiguous().view(ms_bands, 1, h_hr, w_hr)
+    if downsample_mode == "area":
+        msi_pad = F.pad(msi_bc, (pad_left, pad_right, pad_top, pad_bottom), mode="constant", value=0.0)
+    else:
+        msi_pad = _reflect_pad_2d(msi_bc, pad_left, pad_right, pad_top, pad_bottom)
+
+    off = int(sampling_offset)
+    end_h = off + (h_lr - 1) * int(ratio) + ker_size
+    end_w = off + (w_lr - 1) * int(ratio) + ker_size
+    msi_cropped = msi_pad[:, :, off:end_h, off:end_w].contiguous()
+
+    psf_param = nn.Parameter(
+        torch.full((1, 1, ker_size, ker_size), 1.0 / float(ker_size * ker_size), dtype=torch.float32, device=dev)
+    )
+    try:
+        opt = optim.Adam([psf_param], lr=float(lr), fused=(dev.type == "cuda"))
+    except Exception:
+        opt = optim.Adam([psf_param], lr=float(lr))
+
+    final_l1 = float("nan")
+    n_elems = float(max(1, y_low.numel()))
+    for _ in range(int(max_iter)):
+        z_low = F.conv2d(
+            msi_cropped,
+            psf_param,
+            bias=None,
+            stride=(int(ratio), int(ratio)),
+            padding=0,
+            groups=1,
+        ).view(1, ms_bands, h_lr, w_lr)
+        z_low = torch.clamp(z_low, 0.0, 1.0)
+        loss = torch.sum(torch.abs(y_low - z_low))
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+        with torch.no_grad():
+            psf_param.data.clamp_(0.0, 1.0)
+            s = psf_param.data.sum()
+            if float(s.item()) > 1e-12:
+                psf_param.data.div_(s)
+            else:
+                psf_param.data.fill_(1.0 / float(ker_size * ker_size))
+        final_l1 = float(loss.item()) / n_elems
+
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+    elapsed = time.perf_counter() - t0
+    return psf_param.detach().clone(), float(elapsed), float(final_l1)
+
+
 def run_pipeline(
     HR_MSI: np.ndarray,
     LR_HSI: np.ndarray,
@@ -408,15 +492,20 @@ def run_pipeline(
     lam_A: float = 1.0,
     lam_B: float = 1.0,
     lam_C: float = 1e-3,
+    blind_max_iter: int = 5000,
+    blind_lr: float = 5e-5,
     train_mode: str = "patch",
     patch_target_pixels: int = 40000,
     device: str = "auto",
     show_progress: bool = False,
 ):
-    """HyperBench-facing MIAE reconstruction pipeline following official `liuofficial/MIAE`."""
+    """HyperBench-facing MIAE reconstruction pipeline following official `liuofficial/MIAE`.
+
+    When ``psf is None`` (HyperBench ``psf_given_to_methods="none"`` PSF-blind mode),
+    automatically runs official Stage-1 ``BlindNet`` (with the known calibrated ``srf``
+    held fixed) to estimate the spatial degradation kernel directly from ``(LR_HSI, HR_MSI)``.
+    """
     meta = metadata or {}
-    if psf is None:
-        raise ValueError("MIAE requires a 2D PSF array (`inputs.psf`), got None.")
     if srf is None:
         raise ValueError("MIAE requires a 2D SRF array (`inputs.srf`), got None.")
 
@@ -437,14 +526,14 @@ def run_pipeline(
 
     I_HS = np.asarray(LR_HSI, dtype=np.float32)
     I_MS = np.asarray(HR_MSI, dtype=np.float32)
-    psf_arr = np.asarray(psf, dtype=np.float32)
     srf_arr = np.asarray(srf, dtype=np.float32)
 
     h, w, hs_bands = I_HS.shape
     H, W, ms_bands = I_MS.shape
     ratio = int(meta.get("downsample_ratio", max(1, H // max(1, h))))
     downsample_mode = str(meta.get("downsample_mode", "system")).strip().lower()
-    sampling_offset = int(meta.get("sampling_offset", ratio // 2 if downsample_mode == "system" else 0))
+    raw_off = meta.get("sampling_offset")
+    sampling_offset = int(raw_off) if raw_off is not None else (ratio // 2 if downsample_mode == "system" else 0)
 
     resolved_edm = resolve_miae_edm_num(edm_num, meta, num_hsi_bands=hs_bands)
 
@@ -456,9 +545,29 @@ def run_pipeline(
 
     srf_2d = torch.from_numpy(np.ascontiguousarray(srf_arr)).to(dev)
 
-    # Flip kernel in system mode so F.conv2d performs true mathematical 2D convolution
-    psf_for_conv = psf_arr[::-1, ::-1].copy() if downsample_mode != "area" else psf_arr.copy()
-    psf_t = torch.from_numpy(psf_for_conv[None, None, ...]).to(dev)
+    blind_psf_estimated = psf is None
+    blind_psf_time_sec = 0.0
+    blind_psf_l1_loss = float("nan")
+    if psf is None:
+        psf_t, blind_psf_time_sec, blind_psf_l1_loss = estimate_blind_psf_miae(
+            hsi_t,
+            msi_t,
+            srf_2d,
+            ratio=ratio,
+            downsample_mode=downsample_mode,
+            sampling_offset=sampling_offset,
+            max_iter=int(blind_max_iter),
+            lr=float(blind_lr),
+        )
+        kh, kw = int(psf_t.shape[-2]), int(psf_t.shape[-1])
+        ker_size = kh
+    else:
+        psf_arr = np.asarray(psf, dtype=np.float32)
+        # Flip kernel in system mode so F.conv2d performs true mathematical 2D convolution
+        psf_for_conv = psf_arr[::-1, ::-1].copy() if downsample_mode != "area" else psf_arr.copy()
+        psf_t = torch.from_numpy(psf_for_conv[None, None, ...]).to(dev)
+        kh, kw = int(psf_arr.shape[0]), int(psf_arr.shape[1])
+        ker_size = kh
 
     model = AENet(hs_bands=hs_bands, ms_bands=ms_bands, edm_num=resolved_edm, stage=stage).to(dev)
     try:
@@ -475,10 +584,8 @@ def run_pipeline(
         lr_lambda=lambda epoch: max(0.0, 1.0 - max(0, epoch + 1 - 1000) / 9000.0),
     )
 
-    ker_size = int(psf_arr.shape[0])
-    kh, kw = int(psf_arr.shape[0]), int(psf_arr.shape[1])
-    raw_hs_border = math.ceil((ker_size - 1) / 2.0 / max(1, ratio))
     max_safe_border = max(0, (min(h, w) - 1) // 2)
+    raw_hs_border = math.ceil((ker_size - 1) / 2.0 / max(1, ratio))
     hs_border = min(raw_hs_border, max_safe_border)
     ms_border = hs_border * ratio
 
@@ -692,6 +799,10 @@ def run_pipeline(
         "edm_num": int(resolved_edm),
         "stage": int(stage),
         "max_iter": int(max_iter),
+        "blind_psf_estimated": bool(blind_psf_estimated),
+        "blind_psf_kernel_size": int(ker_size),
+        "blind_psf_time_sec": float(blind_psf_time_sec),
+        "blind_psf_l1_loss": float(blind_psf_l1_loss),
         "training_time_sec": float(training_time),
         "inference_time_sec": float(inference_time),
         "num_parameters": int(num_params),

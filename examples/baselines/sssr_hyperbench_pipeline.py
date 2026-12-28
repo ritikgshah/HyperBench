@@ -378,6 +378,23 @@ def infer_and_profile_sssr(
     return pred_np, num_params, int(flops), peak_mem_mb, inference_time
 
 
+def _build_sssr_default_gaussian_psf(scale: int) -> np.ndarray:
+    """Official `rajaei-arash/SSSR-HSI-MSI-Fusion` assumed Gaussian PSF when PSF is unknown.
+
+    Matches `SSSR_WashingtonDC_4x.txt` (`cv.GaussianBlur(hrmsi, (scale+1, scale+1), sig)`
+    with `sig = scale / 2.35482`, i.e., Gaussian FWHM equal to spatial ratio `scale`).
+    """
+    r = max(1, int(scale))
+    ksize = r + 1 if (r % 2 == 0) else r
+    radius = ksize // 2
+    sigma = max(float(r) / 2.35482, 1e-6)
+    coords = np.arange(-radius, radius + 1, dtype=np.float64)
+    xx, yy = np.meshgrid(coords, coords)
+    kernel = np.exp(-0.5 * (xx * xx + yy * yy) / (sigma * sigma))
+    kernel /= float(kernel.sum())
+    return kernel.astype(np.float32)
+
+
 def run_pipeline(
     HR_MSI: np.ndarray,
     LR_HSI: np.ndarray,
@@ -390,11 +407,14 @@ def run_pipeline(
     learning_rate: float = 0.001,
     show_progress: bool = False,
 ):
-    """HyperBench-facing SSSR reconstruction pipeline."""
+    """HyperBench-facing SSSR reconstruction pipeline.
+
+    When ``psf is None`` (HyperBench ``psf_given_to_methods="none"`` PSF-blind mode),
+    falls back to the official SSSR repository's assumed Gaussian blur kernel
+    (``ksize = scale + 1``, ``sigma = scale / 2.35482``) since SSSR has no blind PSF estimator.
+    """
     _ = srf
     meta = metadata or {}
-    if psf is None:
-        raise ValueError("SSSR requires a 2D PSF array (`inputs.psf`), got None.")
 
     tf.keras.backend.clear_session()
     gc.collect()
@@ -408,13 +428,21 @@ def run_pipeline(
 
     scale = int(meta.get("downsample_ratio", max(1, H // max(1, h_lr))))
     downsample_mode = str(meta.get("downsample_mode", "system")).strip().lower()
-    sampling_offset = int(meta.get("sampling_offset", scale // 2 if downsample_mode == "system" else 0))
+    raw_off = meta.get("sampling_offset")
+    sampling_offset = int(raw_off) if raw_off is not None else (int(np.ceil(scale / 2.0)) if downsample_mode == "system" else 0)
+
+    if psf is None:
+        psf_used = _build_sssr_default_gaussian_psf(scale)
+        assumed_psf = "gaussian_fwhm_r"
+    else:
+        psf_used = np.asarray(psf, dtype=np.float32)
+        assumed_psf = "provided"
 
     t_train_start = time.perf_counter()
     mrdata, lrdata = prepare_hsi_msi_data(
         HR_MSI=hr_msi,
         LR_HSI=lr_hsi,
-        psf=psf,
+        psf=psf_used,
         scale=scale,
         downsample_mode=downsample_mode,
         sampling_offset=sampling_offset,
@@ -449,6 +477,9 @@ def run_pipeline(
         "epochs": int(epochs),
         "batch_size": int(batch_size),
         "learning_rate": float(learning_rate),
+        "blind_psf_estimated": False,
+        "assumed_psf": assumed_psf,
+        "blind_psf_kernel_size": int(psf_used.shape[0]),
         "training_time_sec": float(training_time),
         "inference_time_sec": float(inference_time),
         "num_parameters": int(num_params),

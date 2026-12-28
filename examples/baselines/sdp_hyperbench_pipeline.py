@@ -876,6 +876,87 @@ def compute_flops_sdp(
     return int(2 * macs), int(macs)
 
 
+def estimate_blind_psf_sdp(
+    hsi_lr_t: torch.Tensor,
+    msi_hr_t: torch.Tensor,
+    srf_t: torch.Tensor,
+    *,
+    ratio: int,
+    downsample_mode: str = "system",
+    sampling_offset: int = 0,
+    max_iter: int = 5000,
+    lr: float = 1e-5,
+) -> tuple[torch.Tensor, float, float]:
+    """Official `liuofficial/SDP` Stage-1 `BlindNet` estimating PSF with known calibrated SRF fixed.
+
+    Matches `SDP/blind.py` (`ker_size = 2 * ratio - 1`, uniform init `1 / ker_size^2`,
+    `Adam(lr=1e-5)`, `max_iter=5000`, L1 loss `sum(|Ylow - Zlow|)`, non-negative unit-sum
+    projection after every step). Returns `(psf_conv_11kk, elapsed_sec, final_mean_l1)`.
+    """
+    dev = hsi_lr_t.device
+    _, _, h_lr, w_lr = hsi_lr_t.shape
+    c_ms, h_hr, w_hr = msi_hr_t.shape
+    ker_size = max(3, 2 * int(ratio) - 1)
+    if ker_size % 2 == 0:
+        ker_size += 1
+
+    t0 = time.perf_counter()
+    y_low = torch.clamp(F.conv2d(hsi_lr_t, srf_t, None), 0.0, 1.0).detach()
+
+    pad_top = ker_size // 2
+    pad_bottom = ker_size - 1 - pad_top
+    pad_left = ker_size // 2
+    pad_right = ker_size - 1 - pad_left
+    msi_bc = msi_hr_t.contiguous().view(c_ms, 1, h_hr, w_hr)
+    if downsample_mode == "area":
+        msi_pad = F.pad(msi_bc, (pad_left, pad_right, pad_top, pad_bottom), mode="constant", value=0.0)
+    else:
+        msi_pad = _reflect_pad_2d(msi_bc, pad_left, pad_right, pad_top, pad_bottom)
+
+    off = int(sampling_offset)
+    end_h = off + (h_lr - 1) * int(ratio) + ker_size
+    end_w = off + (w_lr - 1) * int(ratio) + ker_size
+    msi_cropped = msi_pad[:, :, off:end_h, off:end_w].contiguous()
+
+    psf_param = nn.Parameter(
+        torch.full((1, 1, ker_size, ker_size), 1.0 / float(ker_size * ker_size), dtype=torch.float32, device=dev)
+    )
+    try:
+        opt = torch.optim.Adam([psf_param], lr=float(lr), fused=(dev.type == "cuda"))
+    except Exception:
+        opt = torch.optim.Adam([psf_param], lr=float(lr))
+
+    final_l1 = float("nan")
+    n_elems = float(max(1, y_low.numel()))
+    for _ in range(int(max_iter)):
+        z_low = F.conv2d(
+            msi_cropped,
+            psf_param,
+            bias=None,
+            stride=(int(ratio), int(ratio)),
+            padding=0,
+            groups=1,
+        ).view(1, c_ms, h_lr, w_lr)
+        z_low = torch.clamp(z_low, 0.0, 1.0)
+        loss = torch.sum(torch.abs(y_low - z_low))
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+        with torch.no_grad():
+            psf_param.data.clamp_(0.0, 1.0)
+            s = psf_param.data.sum()
+            if float(s.item()) > 1e-12:
+                psf_param.data.div_(s)
+            else:
+                psf_param.data.fill_(1.0 / float(ker_size * ker_size))
+        final_l1 = float(loss.item()) / n_elems
+
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+    elapsed = time.perf_counter() - t0
+    return psf_param.detach().clone(), float(elapsed), float(final_l1)
+
+
 def run_pipeline(
     HR_MSI: np.ndarray,
     LR_HSI: np.ndarray,
@@ -897,14 +978,20 @@ def run_pipeline(
     lam_A: float = 0.1,
     lam_B: float = 1.0,
     lam_gamma: float = 1e-3,
+    blind_max_iter: int = 5000,
+    blind_lr: float = 1e-5,
     pixel_chunk_size: int = 400_000,
     device: str = "auto",
     show_progress: bool = False,
 ):
-    """HyperBench-facing SDP reconstruction pipeline."""
+    """HyperBench-facing SDP reconstruction pipeline.
+
+    When ``psf is None`` (HyperBench ``psf_given_to_methods="none"`` PSF-blind mode),
+    automatically runs official ``SDP/blind.py`` ``BlindNet`` (with the known calibrated
+    ``srf`` held fixed) to estimate the spatial degradation kernel directly from
+    ``(LR_HSI, HR_MSI)``.
+    """
     meta = metadata or {}
-    if psf is None:
-        raise ValueError("SDP requires a 2D PSF array (`inputs.psf`), got None.")
     if srf is None:
         raise ValueError("SDP requires a 2D SRF array (`inputs.srf`), got None.")
 
@@ -924,24 +1011,42 @@ def run_pipeline(
 
     lr_hsi_np = np.asarray(LR_HSI, dtype=np.float32)
     hr_msi_np = np.asarray(HR_MSI, dtype=np.float32)
-    psf_np = np.asarray(psf, dtype=np.float32)
     srf_np = np.asarray(srf, dtype=np.float32)
 
     h_lr, w_lr, c_hs = lr_hsi_np.shape
     h_hr, w_hr, c_ms = hr_msi_np.shape
     ratio = int(meta.get("downsample_ratio", max(1, h_hr // max(1, h_lr))))
     downsample_mode = str(meta.get("downsample_mode", "system")).strip().lower()
-    sampling_offset = int(meta.get("sampling_offset", ratio // 2 if downsample_mode == "system" else 0))
+    raw_off = meta.get("sampling_offset")
+    sampling_offset = int(raw_off) if raw_off is not None else (ratio // 2 if downsample_mode == "system" else 0)
     resolved_sdp_lr = resolve_sdp_lr(sdp_lr, meta, num_hsi_bands=c_hs)
 
     # Prepare tensors
     spec_matrix = torch.from_numpy(np.ascontiguousarray(lr_hsi_np.reshape(-1, c_hs))).to(dev)
     hsi_lr_t = torch.from_numpy(np.ascontiguousarray(lr_hsi_np.transpose(2, 0, 1))[None, ...]).to(dev)
     msi_hr_t = torch.from_numpy(np.ascontiguousarray(hr_msi_np.transpose(2, 0, 1))).to(dev)
-
-    psf_for_conv = psf_np[::-1, ::-1].copy() if downsample_mode != "area" else psf_np.copy()
-    psf_hs = torch.from_numpy(psf_for_conv[None, None, ...]).to(dev)
     srf_t = torch.from_numpy(np.ascontiguousarray(srf_np[:, :, None, None])).to(dev)
+
+    blind_psf_estimated = psf is None
+    blind_psf_time_sec = 0.0
+    blind_psf_l1_loss = float("nan")
+    if psf is None:
+        psf_hs, blind_psf_time_sec, blind_psf_l1_loss = estimate_blind_psf_sdp(
+            hsi_lr_t,
+            msi_hr_t,
+            srf_t,
+            ratio=ratio,
+            downsample_mode=downsample_mode,
+            sampling_offset=sampling_offset,
+            max_iter=int(blind_max_iter),
+            lr=float(blind_lr),
+        )
+        psf_shape_hw = (int(psf_hs.shape[-2]), int(psf_hs.shape[-1]))
+    else:
+        psf_np = np.asarray(psf, dtype=np.float32)
+        psf_for_conv = psf_np[::-1, ::-1].copy() if downsample_mode != "area" else psf_np.copy()
+        psf_hs = torch.from_numpy(psf_for_conv[None, None, ...]).to(dev)
+        psf_shape_hw = (int(psf_np.shape[0]), int(psf_np.shape[1]))
 
     # Stage 1: Train Spectral Diffusion Model (SDM)
     sdm_cfg = SDMConfig(
@@ -1018,7 +1123,7 @@ def run_pipeline(
         wrapper,
         hsi_lr_t,
         msi_hr_4d,
-        psf_shape=(int(psf_np.shape[0]), int(psf_np.shape[1])),
+        psf_shape=psf_shape_hw,
     )
 
     SR_image = np.transpose(sr_chw.detach().cpu().numpy(), (1, 2, 0))
@@ -1030,9 +1135,13 @@ def run_pipeline(
         "sdm_epochs": int(sdm_epochs),
         "timesteps": int(timesteps),
         "inner_K": int(inner_K),
+        "blind_psf_estimated": bool(blind_psf_estimated),
+        "blind_psf_kernel_size": int(psf_shape_hw[0]),
+        "blind_psf_time_sec": float(blind_psf_time_sec),
+        "blind_psf_l1_loss": float(blind_psf_l1_loss),
         "sdm_training_time_sec": float(sdm_time),
         "sdp_optimization_time_sec": float(sdp_time),
-        "training_time_sec": float(sdm_time + sdp_time),
+        "training_time_sec": float(blind_psf_time_sec + sdm_time + sdp_time),
         "inference_time_sec": float(single_step_inf_time),
         "num_parameters": int(num_params),
         "flops": int(flops_single_step),

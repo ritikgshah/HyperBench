@@ -38,7 +38,7 @@ class BenchmarkConfig:
 
     # Forward-model & physical controls (v0.2)
     downsample_mode: str = "system"          # "system" (v0.2) | "area" (v0.1 legacy)
-    psf_given_to_methods: str = "system"     # "system" | "optics"
+    psf_given_to_methods: str = "system"     # "system" | "optics" | "none" (PSF-blind)
     scale_psf_with_ratio: bool = False
     legacy_v1_psfs: bool = False
     legacy_v1_metrics: bool = False

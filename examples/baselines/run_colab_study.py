@@ -115,8 +115,10 @@ WORKER_SCRIPT = REPO_ROOT / "examples" / "baselines" / "run_shard_job.py"
 
 from baselines.study_protocol import (  # noqa: E402
     ALL_6_METHODS,
+    PSF_BLIND_SHARD_ORDER,
     SCENES_REGISTRY,
     build_all_phase1_jobs,
+    build_psf_blind_jobs,
     plan_method_shards,
 )
 from hyperbench.benchmark.results import load_completed_case_ids  # noqa: E402
@@ -196,9 +198,16 @@ def _parse_shard_ids(spec: str, max_shards: int) -> List[int]:
     return out
 
 
-def ensure_method_shard_manifests(drive_root: Path) -> List[Dict[str, Any]]:
-    """Build or refresh the 6 clean 1-method-per-shard JSON manifests under HyperBench_v0.2/configs/shards."""
+def ensure_method_shard_manifests(
+    drive_root: Path,
+    suite_name: str = "main_v02",
+) -> List[Dict[str, Any]]:
+    """Build or refresh clean 1-method-per-shard JSON manifests for `main_v02` or `main_psf_blind`."""
     hb_root = drive_root / "HyperBench_v0.2"
+    if suite_name == "main_psf_blind":
+        shards_dir = hb_root / "configs" / "shards_psf_blind"
+        jobs = build_psf_blind_jobs(drive_root=drive_root)
+        return plan_method_shards(jobs, shards_dir=shards_dir, method_order=PSF_BLIND_SHARD_ORDER)
     shards_dir = hb_root / "configs" / "shards"
     jobs = build_all_phase1_jobs(drive_root=drive_root, include_diag_suite=False)
     return plan_method_shards(jobs, shards_dir=shards_dir)
@@ -300,15 +309,18 @@ def run_calibration(
     drive_root: Path,
     local_cache_root: Path,
     scene_name: str = "pavia_university",
+    suite_name: str = "main_v02",
     heartbeat_sec: float = 20.0,
 ) -> int:
-    """Measure exact per-case speed, baseline GPU MB, and peak GPU MB for all 6 methods on a real scene."""
+    """Measure exact per-case speed, baseline GPU MB, and peak GPU MB on a real scene."""
     hb_root = drive_root / "HyperBench_v0.2"
     drive_cache = hb_root / "cache_inputs" / "main_v02" / scene_name
     if not (drive_cache / "manifest.json").exists():
         print(f"ERROR: Missing cached inputs at {drive_cache}. Run Notebook 01 first.", flush=True)
         return 1
 
+    methods_to_run = PSF_BLIND_SHARD_ORDER if suite_name == "main_psf_blind" else ALL_6_METHODS
+    n_methods = len(methods_to_run)
     pavia_px = SCENES_REGISTRY[scene_name]["cropped_hw"][0] * SCENES_REGISTRY[scene_name]["cropped_hw"][1]
     total_case_px = sum(
         SCENES_REGISTRY[s]["expected_valid_main_cases"]
@@ -318,9 +330,10 @@ def run_calibration(
     )
     px_equiv_290 = float(total_case_px) / float(pavia_px)
 
+    suite_label = "PSF-BLIND (4 METHODS)" if suite_name == "main_psf_blind" else "ORACLE-PSF (6 METHODS)"
     print("=" * 116)
     print(
-        f"HYPERBENCH v0.2 — 6-METHOD FULL-RESOLUTION GPU CALIBRATION "
+        f"HYPERBENCH — {suite_label} FULL-RESOLUTION GPU CALIBRATION "
         f"(Scene: {_scene_title(scene_name)} | GPU: {_query_gpu_line()})"
     )
     print("Isolated in /tmp (does NOT touch Drive results/ or predictions/).")
@@ -329,10 +342,10 @@ def run_calibration(
     rows_summary: List[Dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="hb_calib_") as tmp_s:
         tmp_dir = Path(tmp_s)
-        for m_idx, method_name in enumerate(ALL_6_METHODS, start=1):
+        for m_idx, method_name in enumerate(methods_to_run, start=1):
             job = {
-                "job_id": f"calib__{scene_name}__{method_name}",
-                "suite_name": "main_v02",
+                "job_id": f"calib__{suite_name}__{scene_name}__{method_name}",
+                "suite_name": suite_name,
                 "scene_name": scene_name,
                 "method_name": method_name,
                 "expected_cases": 1,
@@ -361,7 +374,7 @@ def run_calibration(
                 "--max-cases",
                 "1",
             ]
-            print(f"[{m_idx}/6] Calibrating {method_name} on {_scene_title(scene_name)} (1 case, r=4, c=4)...", flush=True)
+            print(f"[{m_idx}/{n_methods}] Calibrating {method_name} ({suite_name}) on {_scene_title(scene_name)} (1 case, r=4, c=4)...", flush=True)
             rc, logs = _spawn_worker_with_heartbeat(
                 cmd,
                 label=f"Calib {method_name}",
@@ -379,14 +392,15 @@ def run_calibration(
             wall = _safe_float(captured_row.get("runtime_seconds")) or 0.0
             base_mb = _safe_float(captured_row.get("gpu_baseline_memory_mb"))
             peak_mb = _safe_float(captured_row.get("gpu_peak_memory_mb") or captured_row.get("gpu_memory_mb"))
+            blind_s = _safe_float(captured_row.get("blind_psf_time_sec"))
+            blind_l1 = _safe_float(captured_row.get("blind_psf_l1_loss"))
+            blind_k = captured_row.get("blind_psf_kernel_size", "")
             # Realistic 290-case shard projection accounting for r=4 calibration vs r>=8 majority:
             if method_name == "SDP":
                 est_shard_sec = wall * px_equiv_290
             elif method_name == "MIAE":
-                # Official patch-batch MIAE uses constant ~40k HR px/step across scenes (faster on DC/Botswana edm=30 & r>=8)
                 est_shard_sec = wall * 195.0
             elif method_name == "C2FF":
-                # r=4 has 4x-64x more LR pixels than r=8,16,32 (6 of 7 operating points)
                 est_shard_sec = wall * 145.0
             elif method_name == "SSSR":
                 est_shard_sec = wall * 110.0
@@ -407,16 +421,21 @@ def run_calibration(
             )
             b_str = f"{base_mb:5.1f}MB" if base_mb is not None else "   n/a"
             p_str = f"{peak_mb:7.1f}MB" if peak_mb is not None else "     n/a"
+            blind_note = ""
+            if suite_name == "main_psf_blind":
+                bs_str = f"{blind_s:.2f}s" if blind_s is not None else "n/a"
+                bl_str = f"{blind_l1:.5f}" if blind_l1 is not None else "assumed"
+                blind_note = f" | blind(k={blind_k}, t={bs_str}, L1={bl_str})"
             print(
                 f"  OK {method_name:<12s} | train={tr:7.2f}s | inf={inf:7.4f}s | wall={wall:7.2f}s | "
-                f"base_VRAM={b_str} | peak_VRAM={p_str} | est_290_shard≈{_fmt_duration(est_shard_sec)}",
+                f"base_VRAM={b_str} | peak_VRAM={p_str}{blind_note} | est_290_shard≈{_fmt_duration(est_shard_sec)}",
                 flush=True,
             )
 
     tot_est = sum(r["est_shard_sec"] for r in rows_summary)
     print("-" * 116)
-    print(f"CALIBRATION SUMMARY — Projected Total Wall Time (All 6 Method Shards / 1,740 cases): ~{_fmt_duration(tot_est)}")
-    print("All 6 methods passed full-resolution GPU execution with clean pre-case GPU reset.")
+    print(f"CALIBRATION SUMMARY ({suite_name}) — Projected Total Wall Time ({n_methods} Shards / {n_methods * 290:,} cases): ~{_fmt_duration(tot_est)}")
+    print(f"All {n_methods} methods passed full-resolution GPU execution with clean pre-case GPU reset.")
     print("=" * 116, flush=True)
     return 0
 
@@ -425,19 +444,25 @@ def run_study(
     drive_root: Path,
     local_cache_root: Path,
     shards_spec: str = "1-6",
+    suite_name: str = "main_v02",
     heartbeat_sec: float = 20.0,
     print_each_case: bool = True,
 ) -> int:
     """Execute the selected 1-method-per-shard manifests sequentially with live ASCII progress & Drive telemetry."""
     hb_root = drive_root / "HyperBench_v0.2"
     results_dir = hb_root / "results"
-    status_dir = results_dir / "shard_status"
+    if suite_name == "main_psf_blind":
+        status_dir = results_dir / "psf_blind_shard_status"
+        master_case_csv = results_dir / "psf_blind_case_execution_telemetry.csv"
+        master_job_csv = results_dir / "psf_blind_job_execution_summary.csv"
+    else:
+        status_dir = results_dir / "shard_status"
+        master_case_csv = results_dir / "master_case_execution_telemetry.csv"
+        master_job_csv = results_dir / "master_job_execution_summary.csv"
     status_dir.mkdir(parents=True, exist_ok=True)
-    master_case_csv = results_dir / "master_case_execution_telemetry.csv"
-    master_job_csv = results_dir / "master_job_execution_summary.csv"
     overview_txt = status_dir / "all_shards_overview.txt"
 
-    all_shards = ensure_method_shard_manifests(drive_root)
+    all_shards = ensure_method_shard_manifests(drive_root, suite_name=suite_name)
     shard_by_id = {int(s["shard_id"]): s for s in all_shards}
     selected_ids = _parse_shard_ids(shards_spec, max_shards=len(all_shards))
     gpu_banner = _query_gpu_line()
@@ -603,7 +628,7 @@ def run_study(
     study_t0 = time.perf_counter()
     grand_done, grand_exp = refresh_drive_summaries(study_t0, "STARTING_OR_RESUMING")
     print("=" * 116)
-    print(f"HYPERBENCH v0.2 — 6 METHOD SHARDS RUNNER (Selected Shards: {selected_ids})")
+    print(f"HYPERBENCH ({suite_name}) — {len(all_shards)} METHOD SHARDS RUNNER (Selected Shards: {selected_ids})")
     print(f"GPU: {gpu_banner}")
     print(f"Overall Saved Progress: {_ascii_bar(grand_done, grand_exp)}")
     print("=" * 116, flush=True)
@@ -622,7 +647,7 @@ def run_study(
         s_exp = sum(_count_verified_done(j)[1] for j in s_jobs)
 
         print("\n" + "#" * 116)
-        print(f"### SHARD {sid:02d}/06 — {m_name.upper()} (All 5 HSI Scenes) | {_ascii_bar(s_done, s_exp)}")
+        print(f"### SHARD {sid:02d}/{len(all_shards):02d} — {m_name.upper()} ({suite_name}, All 5 HSI Scenes) | {_ascii_bar(s_done, s_exp)}")
         print("#" * 116, flush=True)
 
         for j_idx, job in enumerate(s_jobs, start=1):
@@ -756,7 +781,7 @@ def run_study(
                 f"RUNNING (Shard {sid:02d} {m_name} Scene {j_idx}/5 done)",
             )
 
-        print(f"\n*** COMPLETED SHARD {sid:02d}/06 ({m_name}) — ALL 5 HSI SCENES FINISHED ***\n", flush=True)
+        print(f"\n*** COMPLETED SHARD {sid:02d}/{len(all_shards):02d} ({m_name}) — ALL 5 HSI SCENES FINISHED ***\n", flush=True)
 
     final_phase = "ALL_COMPLETE" if not failed_jobs else f"INCOMPLETE ({failed_jobs})"
     refresh_drive_summaries(study_t0, final_phase)
@@ -783,10 +808,17 @@ def main() -> None:
         help="Fast local VM SSD cache folder for degraded inputs.",
     )
     parser.add_argument(
+        "--suite",
+        type=str,
+        default="main_v02",
+        choices=["main_v02", "main_psf_blind"],
+        help="Study suite to run: 'main_v02' (oracle system_psf) or 'main_psf_blind' (psf_given_to_methods=none).",
+    )
+    parser.add_argument(
         "--shards",
         type=str,
-        default="1-6",
-        help="Method shard IDs to run (e.g. '1-6', '1,2,3', '5').",
+        default="all",
+        help="Method shard IDs to run (e.g. 'all', '1-3', '4', '1-6').",
     )
     parser.add_argument(
         "--heartbeat-sec",
@@ -817,6 +849,7 @@ def main() -> None:
             drive_root=args.drive_root,
             local_cache_root=args.local_cache_root,
             scene_name=args.calibrate_scene,
+            suite_name=args.suite,
             heartbeat_sec=args.heartbeat_sec,
         )
         sys.exit(rc)
@@ -825,6 +858,7 @@ def main() -> None:
         drive_root=args.drive_root,
         local_cache_root=args.local_cache_root,
         shards_spec=args.shards,
+        suite_name=args.suite,
         heartbeat_sec=args.heartbeat_sec,
         print_each_case=not args.quiet_cases,
     )

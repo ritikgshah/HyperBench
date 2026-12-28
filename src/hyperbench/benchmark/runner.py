@@ -47,6 +47,31 @@ from hyperbench.utils import (
 Array = np.ndarray
 
 
+def _resolve_psf_given_mode(raw: str) -> str:
+    mode = str(raw).strip().lower()
+    if mode == "blind":
+        return "none"
+    if mode not in {"system", "optics", "none"}:
+        raise ValueError(
+            f"psf_given_to_methods must be 'system', 'optics', or 'none' (got {raw!r})."
+        )
+    return mode
+
+
+def _select_psf_for_method(
+    psf_given_to_methods: str,
+    *,
+    optics_psf: Optional[Array],
+    system_psf: Optional[Array],
+) -> Optional[Array]:
+    mode = _resolve_psf_given_mode(psf_given_to_methods)
+    if mode == "none":
+        return None
+    if mode == "optics":
+        return optics_psf
+    return system_psf
+
+
 def _prepare_gt_scene(scene: Array, case_or_cfg) -> Array:
     """Validate, crop to ``crop_scene_multiple``, and normalize ground-truth HSI once."""
     work = ensure_channel_last_hsi(scene, name="scene")
@@ -172,10 +197,10 @@ def _build_synthetic_case(
         if spatial_cache is not None and case.user_psf is None:
             spatial_cache[spat_key] = (lr_hsi, optics_psf, system_psf, sampling_offset)
 
-    psf_for_method = (
-        optics_psf
-        if case.psf_given_to_methods.strip().lower() == "optics"
-        else system_psf
+    psf_for_method = _select_psf_for_method(
+        case.psf_given_to_methods,
+        optics_psf=optics_psf,
+        system_psf=system_psf,
     )
 
     return SyntheticCase(
@@ -285,10 +310,10 @@ def _load_synthetic_case_from_cache(
         band_specs = data["band_specs"].astype(np.float32) if "band_specs" in data else None
         sampling_offset = int(data["sampling_offset"]) if "sampling_offset" in data else 0
 
-    psf_for_method = (
-        optics_psf
-        if case.psf_given_to_methods.strip().lower() == "optics"
-        else system_psf
+    psf_for_method = _select_psf_for_method(
+        case.psf_given_to_methods,
+        optics_psf=optics_psf,
+        system_psf=system_psf,
     )
     return SyntheticCase(
         case=case,
@@ -535,11 +560,13 @@ def run_benchmark(
                         "spectral_snr": case.spectral_snr_db,
                     }
                 )
+            psf_mode_resolved = _resolve_psf_given_mode(case.psf_given_to_methods)
+            is_psf_blind = psf_mode_resolved == "none"
             inputs = ReconstructionInputs(
                 lr_hsi=synthetic_case.lr_hsi,
                 hr_msi=synthetic_case.hr_msi,
                 srf=synthetic_case.srf,
-                psf=synthetic_case.psf,
+                psf=(None if is_psf_blind else synthetic_case.psf),
                 metadata={
                     **case.metadata,
                     "case_id": case.case_id,
@@ -551,14 +578,14 @@ def run_benchmark(
                     "msi_band_count": case.msi_band_count,
                     "spatial_snr_db": case.spatial_snr_db,
                     "spectral_snr_db": case.spectral_snr_db,
-                    "psf_name": case.psf_name,
-                    "psf_sigma": case.psf_sigma,
-                    "psf_kernel_radius": case.psf_kernel_radius,
+                    "psf_name": (None if is_psf_blind else case.psf_name),
+                    "psf_sigma": (None if is_psf_blind else case.psf_sigma),
+                    "psf_kernel_radius": (None if is_psf_blind else case.psf_kernel_radius),
                     "downsample_mode": case.downsample_mode,
-                    "psf_given_to_methods": case.psf_given_to_methods,
-                    "sampling_offset": synthetic_case.sampling_offset,
-                    "optics_psf": synthetic_case.optics_psf,
-                    "system_psf": synthetic_case.system_psf,
+                    "psf_given_to_methods": psf_mode_resolved,
+                    "sampling_offset": (None if is_psf_blind else synthetic_case.sampling_offset),
+                    "optics_psf": (None if is_psf_blind else synthetic_case.optics_psf),
+                    "system_psf": (None if is_psf_blind else synthetic_case.system_psf),
                     "wavelengths": synthetic_case.wavelengths,
                     "band_specs": synthetic_case.band_specs,
                     "fwhm_factor": case.fwhm_factor,

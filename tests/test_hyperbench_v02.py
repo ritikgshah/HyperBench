@@ -489,9 +489,9 @@ def _make_fast_method_kwargs(method_name: str) -> dict:
     if method_name == "SpectraMorph":
         return {"epochs": 2, "hidden_size": 32, "num_endmembers": 4}
     if method_name == "MIAE":
-        return {"max_iter": 2, "edm_num": 6, "stage": 2}
+        return {"max_iter": 2, "edm_num": 6, "stage": 2, "blind_max_iter": 5}
     if method_name == "C2FF":
-        return {"niter2_SPe": 1, "niter_decay2_SPe": 1}
+        return {"niter1": 3, "niter_decay1": 2, "niter2_SPe": 1, "niter_decay2_SPe": 1}
     if method_name == "SDP":
         return {
             "sdm_epochs": 3,
@@ -500,6 +500,7 @@ def _make_fast_method_kwargs(method_name: str) -> dict:
             "sdm_hidden": 32,
             "timesteps": 2,
             "inner_K": 1,
+            "blind_max_iter": 5,
         }
     if method_name == "SSSR":
         return {"epochs": 2, "batch_size": 16}
@@ -760,7 +761,12 @@ def test_official_method_fidelity_contracts():
         assert torch.allclose(y_fast_int, y_full_int, atol=1e-6, rtol=1e-5)
 
     # 8. Method-shard planner builds 6 clean method shards (1 method per shard, 290 cases each = 1,740 total)
-    from baselines.study_protocol import build_all_phase1_jobs, plan_method_shards
+    from baselines.study_protocol import (
+        PSF_BLIND_SHARD_ORDER,
+        build_all_phase1_jobs,
+        build_psf_blind_jobs,
+        plan_method_shards,
+    )
 
     jobs = build_all_phase1_jobs(drive_root="/tmp/hb_check")
     assert len(jobs) == 30
@@ -772,12 +778,67 @@ def test_official_method_fidelity_contracts():
         assert s["total_expected_cases"] == 290
         assert len({j["method_name"] for j in s["jobs"]}) == 1
 
+    # 9. PSF-Blind planner builds 20 jobs / 4 shards / 1,160 new cases reusing main_v02 cache
+    blind_jobs = build_psf_blind_jobs(drive_root="/tmp/hb_check")
+    assert len(blind_jobs) == 20
+    assert all(j["suite_name"] == "main_psf_blind" for j in blind_jobs)
+    assert all("cache_inputs/main_v02/" in j["drive_cache_dir"] for j in blind_jobs)
+    b_shards = plan_method_shards(blind_jobs, method_order=PSF_BLIND_SHARD_ORDER)
+    assert len(b_shards) == 4
+    assert [s["method_name"] for s in b_shards] == ["SSSR", "MIAE", "C2FF", "SDP"]
+    assert sum(s["total_expected_cases"] for s in b_shards) == 1160
+
+
+def test_psf_blind_mode_withholds_psf_and_phase_from_adapter(tmp_path: Path):
+    """Verify HyperBench psf_given_to_methods='none' (and 'blind' alias) strictly withholds PSF & phase."""
+    rng = np.random.default_rng(314)
+    cube = rng.uniform(0.1, 0.9, size=(32, 32, 12)).astype(np.float32)
+    mat_path = tmp_path / "blind_scene.mat"
+    sio.savemat(mat_path, {"cube": cube})
+
+    seen: list[dict] = []
+
+    class InspectPipeline:
+        def run_pipeline(self, HR_MSI, LR_HSI, srf, psf=None, metadata=None):
+            seen.append({"psf": psf, "srf": srf, "metadata": dict(metadata or {})})
+            return _dummy_upsample_fn(LR_HSI, HR_MSI), {}
+
+    for mode_arg in ("none", "blind"):
+        cfg = BenchmarkConfig(
+            scene_path=mat_path,
+            scene_key="cube",
+            psf_names=["airy"],
+            psf_kernel_radii=[3],
+            psf_sigmas=[1.5],
+            downsample_mode="system",
+            psf_given_to_methods=mode_arg,
+            degradation_specs=[DegradationSpec(downsample_ratio=4, msi_band_count=4, spatial_snr_db=35.0)],
+            save_csv=False,
+            fail_fast=True,
+        )
+        adapter = PipelineAdapter(pipeline=InspectPipeline(), name="InspectBlind", add_batch_dim=False)
+        res = run_benchmark(adapter, cfg)
+        assert len(res.rows) == 1
+        assert res.rows[0]["psf_name"] == "airy"
+        assert res.rows[0]["psf_given_to_methods"] == mode_arg
+        last = seen[-1]
+        assert last["psf"] is None
+        assert last["srf"] is not None
+        meta = last["metadata"]
+        assert meta["psf_given_to_methods"] == "none"
+        assert meta["optics_psf"] is None
+        assert meta["system_psf"] is None
+        assert meta["sampling_offset"] is None
+        assert meta["psf_name"] is None
+        assert meta["psf_sigma"] is None
+        assert meta["psf_kernel_radius"] is None
+
 
 @pytest.mark.parametrize(
     "method_name",
     ["SpectraLift", "SpectraMorph", "MIAE", "C2FF", "SDP", "SSSR"],
 )
-def test_all_six_method_adapters_smoke_system_and_optics_psf(
+def test_all_six_method_adapters_smoke_system_optics_and_psf_blind(
     tmp_path: Path,
     method_name: str,
 ):
@@ -798,7 +859,7 @@ def test_all_six_method_adapters_smoke_system_and_optics_psf(
     # Physical wavelengths spanning 400-2450 nm so 4-band IKONOS SRF is 100% covered
     wavelengths = np.linspace(400.0, 2450.0, 12, dtype=np.float32)
 
-    for psf_mode in ("system", "optics"):
+    for psf_mode in ("system", "optics", "none"):
         adapter = build_method_adapter(
             method_name,
             **_make_fast_method_kwargs(method_name),
@@ -834,3 +895,9 @@ def test_all_six_method_adapters_smoke_system_and_optics_psf(
         assert row["flops"] > 0
         assert row["training_time_sec"] >= 0.0
         assert row["inference_time_sec"] >= 0.0
+        if psf_mode == "none" and method_name in ("MIAE", "C2FF", "SDP"):
+            assert row["blind_psf_estimated"] is True
+            assert row["blind_psf_time_sec"] >= 0.0
+            assert np.isfinite(row["blind_psf_l1_loss"])
+        if psf_mode == "none" and method_name == "SSSR":
+            assert row["assumed_psf"] == "gaussian_fwhm_r"

@@ -276,6 +276,84 @@ def _build_lr_msi_fmsi(
     return np.ascontiguousarray(sub, dtype=np.float32)
 
 
+def estimate_blind_lr_msi_c2ff(
+    lr_msi_fhsi_t: torch.Tensor,
+    hr_msi_t: torch.Tensor,
+    *,
+    ratio: int,
+    niter1: int = 3000,
+    niter_decay1: int = 3000,
+    lr_stage1: float = 1e-3,
+) -> tuple[torch.Tensor, float, float]:
+    """Official `JiaxinLiCAS/UMC2FF_GRSL` Stage-1 `BlindNet` estimating PSF with known SRF fixed.
+
+    Matches `model/srf_psf_layer.py` + `model/config.py`: learns an `r x r` non-negative
+    unit-sum PSF applied via non-overlapping strided convolution (`stride=r, padding=0`)
+    for `niter1=3000` + `niter_decay1=3000` linear-decay steps at `lr_stage1=1e-3` under
+    sum-L1 loss against `lr_msi_fhsi_t`. Returns `(lr_msi_fmsi_est, elapsed_sec, final_mean_l1)`.
+    """
+    import torch.nn.functional as F
+
+    dev = hr_msi_t.device
+    _, ms_band, h_lr, w_lr = lr_msi_fhsi_t.shape
+    r = int(ratio)
+    hr_crop = hr_msi_t[:, :, : h_lr * r, : w_lr * r].contiguous().view(ms_band, 1, h_lr * r, w_lr * r)
+
+    t0 = time.perf_counter()
+    psf_param = nn.Parameter(
+        torch.full((1, 1, r, r), 1.0 / float(r * r), dtype=torch.float32, device=dev)
+    )
+    try:
+        opt = optim.Adam([psf_param], lr=float(lr_stage1), fused=(dev.type == "cuda"))
+    except Exception:
+        opt = optim.Adam([psf_param], lr=float(lr_stage1))
+
+    n_hold1 = int(niter1)
+    n_dec1 = int(niter_decay1)
+    total_ep1 = n_hold1 + n_dec1
+
+    def _lr_rule1(ep: int) -> float:
+        return max(0.0, 1.0 - max(0, ep + 1 - n_hold1) / float(max(1, n_dec1 + 1)))
+
+    sched = optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_rule1)
+    target = lr_msi_fhsi_t.detach()
+    n_elems = float(max(1, target.numel()))
+    final_l1 = float("nan")
+
+    for _ in range(total_ep1):
+        z_low = F.conv2d(hr_crop, psf_param, bias=None, stride=(r, r), padding=0, groups=1).view(
+            1, ms_band, h_lr, w_lr
+        )
+        z_low = torch.clamp(z_low, 0.0, 1.0)
+        loss = torch.sum(torch.abs(target - z_low))
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+        sched.step()
+        with torch.no_grad():
+            psf_param.data.clamp_(0.0, 1.0)
+            s = psf_param.data.sum()
+            if float(s.item()) > 1e-12:
+                psf_param.data.div_(s)
+            else:
+                psf_param.data.fill_(1.0 / float(r * r))
+        final_l1 = float(loss.item()) / n_elems
+
+    with torch.no_grad():
+        lr_msi_fmsi_est = torch.clamp(
+            F.conv2d(hr_crop, psf_param, bias=None, stride=(r, r), padding=0, groups=1).view(
+                1, ms_band, h_lr, w_lr
+            ),
+            0.0,
+            1.0,
+        )
+
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+    elapsed = time.perf_counter() - t0
+    return lr_msi_fmsi_est.detach(), float(elapsed), float(final_l1)
+
+
 def run_pipeline(
     HR_MSI: np.ndarray,
     LR_HSI: np.ndarray,
@@ -283,6 +361,9 @@ def run_pipeline(
     psf: Optional[np.ndarray] = None,
     metadata: Optional[dict] = None,
     *,
+    niter1: int = 3000,
+    niter_decay1: int = 3000,
+    lr_stage1: float = 1e-3,
     niter2_SPe: int = 7000,
     niter_decay2_SPe: int = 7000,
     lr_stage2_SPe: float = 4e-3,
@@ -290,10 +371,14 @@ def run_pipeline(
     device: str = "auto",
     show_progress: bool = False,
 ):
-    """HyperBench-facing C2FF reconstruction pipeline."""
+    """HyperBench-facing C2FF reconstruction pipeline.
+
+    When ``psf is None`` (HyperBench ``psf_given_to_methods="none"`` PSF-blind mode),
+    automatically runs official Stage-1 ``BlindNet`` (with the known calibrated ``srf``
+    held fixed) to estimate the `r x r` spatial downsampling kernel and produce
+    ``lr_msi_fmsi_est`` directly from ``(LR_HSI, HR_MSI)``.
+    """
     meta = metadata or {}
-    if psf is None:
-        raise ValueError("C2FF requires a 2D PSF array (`inputs.psf`), got None.")
     if srf is None:
         raise ValueError("C2FF requires a 2D SRF array (`inputs.srf`), got None.")
 
@@ -315,13 +400,13 @@ def run_pipeline(
     lr_hsi_np = np.asarray(LR_HSI, dtype=np.float32)
     hr_msi_np = np.asarray(HR_MSI, dtype=np.float32)
     srf_np = np.asarray(srf, dtype=np.float32)
-    psf_np = np.asarray(psf, dtype=np.float32)
 
     h_lr, w_lr, hs_band = lr_hsi_np.shape
     h_hr, w_hr, ms_band = hr_msi_np.shape
     ratio = int(meta.get("downsample_ratio", max(1, h_hr // max(1, h_lr))))
     downsample_mode = str(meta.get("downsample_mode", "system")).strip().lower()
-    sampling_offset = int(meta.get("sampling_offset", ratio // 2 if downsample_mode == "system" else 0))
+    raw_off = meta.get("sampling_offset")
+    sampling_offset = int(raw_off) if raw_off is not None else (ratio // 2 if downsample_mode == "system" else 0)
 
     t_train_start = time.perf_counter()
 
@@ -331,29 +416,46 @@ def run_pipeline(
         0.0,
         1.0,
     )
-    # Exact spatial projection using inputs.psf, clamped to [0, 1] per BlindNet.forward
-    lr_msi_fmsi_est = np.clip(
-        _build_lr_msi_fmsi(
-            hr_msi_np,
-            psf_np,
-            h_lr=h_lr,
-            w_lr=w_lr,
-            ratio=ratio,
-            downsample_mode=downsample_mode,
-            sampling_offset=sampling_offset,
-        ),
-        0.0,
-        1.0,
-    )
 
     lr_hsi_t = torch.from_numpy(np.ascontiguousarray(lr_hsi_np.transpose(2, 0, 1))[None, ...]).to(dev)
     hr_msi_t = torch.from_numpy(np.ascontiguousarray(hr_msi_np.transpose(2, 0, 1))[None, ...]).to(dev)
     lr_msi_fhsi_t = torch.from_numpy(
         np.ascontiguousarray(lr_msi_fhsi_est.transpose(2, 0, 1))[None, ...]
     ).to(dev)
-    lr_msi_fmsi_t = torch.from_numpy(
-        np.ascontiguousarray(lr_msi_fmsi_est.transpose(2, 0, 1))[None, ...]
-    ).to(dev)
+
+    blind_psf_estimated = psf is None
+    blind_psf_time_sec = 0.0
+    blind_psf_l1_loss = float("nan")
+    if psf is None:
+        lr_msi_fmsi_t, blind_psf_time_sec, blind_psf_l1_loss = estimate_blind_lr_msi_c2ff(
+            lr_msi_fhsi_t,
+            hr_msi_t,
+            ratio=ratio,
+            niter1=int(niter1),
+            niter_decay1=int(niter_decay1),
+            lr_stage1=float(lr_stage1),
+        )
+        psf_ksize = int(ratio)
+    else:
+        psf_np = np.asarray(psf, dtype=np.float32)
+        psf_ksize = int(psf_np.shape[0])
+        # Exact spatial projection using inputs.psf, clamped to [0, 1] per BlindNet.forward
+        lr_msi_fmsi_est = np.clip(
+            _build_lr_msi_fmsi(
+                hr_msi_np,
+                psf_np,
+                h_lr=h_lr,
+                w_lr=w_lr,
+                ratio=ratio,
+                downsample_mode=downsample_mode,
+                sampling_offset=sampling_offset,
+            ),
+            0.0,
+            1.0,
+        )
+        lr_msi_fmsi_t = torch.from_numpy(
+            np.ascontiguousarray(lr_msi_fmsi_est.transpose(2, 0, 1))[None, ...]
+        ).to(dev)
 
     band_groups = partition_srf_band_groups(srf_np, ms_band=ms_band, hs_band=hs_band)
     msaf = MSAF(ms_band).to(dev)
@@ -432,6 +534,10 @@ def run_pipeline(
         "niter2_SPe": int(n_hold),
         "niter_decay2_SPe": int(n_decay),
         "srf_group_sizes": [int(len(g)) for g in band_groups],
+        "blind_psf_estimated": bool(blind_psf_estimated),
+        "blind_psf_kernel_size": int(psf_ksize),
+        "blind_psf_time_sec": float(blind_psf_time_sec),
+        "blind_psf_l1_loss": float(blind_psf_l1_loss),
         "training_time_sec": float(training_time),
         "inference_time_sec": float(inference_time),
         "num_parameters": int(inference_params),

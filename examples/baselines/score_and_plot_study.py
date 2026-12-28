@@ -51,8 +51,10 @@ _configure_paths()
 from baselines.study_protocol import (  # noqa: E402
     ALL_10_PSFS,
     ALL_6_METHODS,
+    PSF_BLIND_SHARD_ORDER,
     SCENES_REGISTRY,
     build_all_phase1_jobs,
+    build_psf_blind_jobs,
     build_suite_benchmark_config,
 )
 from hyperbench import (  # noqa: E402
@@ -1139,9 +1141,259 @@ def run_full_cpu_scoring_and_plotting(
     }
 
 
+def generate_dual_protocol_comparison_table(
+    oracle_rows: Sequence[Dict[str, Any]],
+    blind_rows: Sequence[Dict[str, Any]],
+    *,
+    output_tex_path: Path,
+    output_csv_path: Path,
+) -> None:
+    """Write side-by-side Oracle-PSF vs. PSF-Blind comparison table (CSV + LaTeX)."""
+    output_tex_path.parent.mkdir(parents=True, exist_ok=True)
+    output_csv_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _agg(rows_in: Sequence[Dict[str, Any]], m_name: str) -> Dict[str, float]:
+        sub = [r for r in rows_in if r.get("method_name") == m_name]
+        if not sub:
+            return {}
+        psf_psnr = [
+            float(np.mean([_as_float(r.get("PSNR")) for r in sub if r.get("psf_name") == p]))
+            for p in ALL_10_PSFS
+            if any(r.get("psf_name") == p for r in sub)
+        ]
+        psf_psnr = [v for v in psf_psnr if np.isfinite(v)]
+        return {
+            "PSNR": float(np.nanmean([_as_float(r.get("PSNR")) for r in sub])),
+            "PSF_Spread_dB": float(max(psf_psnr) - min(psf_psnr)) if psf_psnr else float("nan"),
+            "SAM": float(np.nanmean([_as_float(r.get("SAM")) for r in sub])),
+            "ERGAS": float(np.nanmean([_as_float(r.get("ERGAS")) for r in sub])),
+            "SSIM": float(np.nanmean([_as_float(r.get("SSIM")) for r in sub])),
+            "UIQI": float(np.nanmean([_as_float(r.get("UIQI")) for r in sub])),
+            "Train_s": float(np.nanmean([_as_float(r.get("training_time_sec")) for r in sub])),
+        }
+
+    csv_rows: List[Dict[str, Any]] = []
+    for m in METHOD_ORDER:
+        o = _agg(oracle_rows, m)
+        b = _agg(blind_rows, m)
+        if not o or not b:
+            continue
+        csv_rows.append(
+            {
+                "Method": m,
+                "Blind_PSNR": round(b["PSNR"], 4),
+                "Oracle_PSNR": round(o["PSNR"], 4),
+                "Delta_PSNR_dB": round(b["PSNR"] - o["PSNR"], 4),
+                "Blind_PSF_Spread_dB": round(b["PSF_Spread_dB"], 4),
+                "Oracle_PSF_Spread_dB": round(o["PSF_Spread_dB"], 4),
+                "Blind_SAM": round(b["SAM"], 4),
+                "Oracle_SAM": round(o["SAM"], 4),
+                "Delta_SAM_deg": round(b["SAM"] - o["SAM"], 4),
+                "Blind_ERGAS": round(b["ERGAS"], 4),
+                "Oracle_ERGAS": round(o["ERGAS"], 4),
+                "Blind_SSIM": round(b["SSIM"], 4),
+                "Oracle_SSIM": round(o["SSIM"], 4),
+                "Blind_UIQI": round(b["UIQI"], 4),
+                "Oracle_UIQI": round(o["UIQI"], 4),
+                "Blind_Train_s": round(b["Train_s"], 2),
+                "Oracle_Train_s": round(o["Train_s"], 2),
+            }
+        )
+
+    if not csv_rows:
+        return
+
+    with output_csv_path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(csv_rows[0].keys()))
+        w.writeheader()
+        w.writerows(csv_rows)
+
+    best_blind_psnr = max(r["Blind_PSNR"] for r in csv_rows)
+    best_blind_sam = min(r["Blind_SAM"] for r in csv_rows)
+    best_blind_ssim = max(r["Blind_SSIM"] for r in csv_rows)
+    best_blind_ergas = min(r["Blind_ERGAS"] for r in csv_rows)
+    best_blind_spread = min(r["Blind_PSF_Spread_dB"] for r in csv_rows)
+
+    lines = [
+        r"\begin{table*}[t]",
+        r"\centering",
+        r"\caption{Operational PSF-Blind (Known-SRF, \texttt{psf\_given\_to\_methods=" + '"none"' + r"}) versus Non-Blind Oracle-PSF (\texttt{"system"}) benchmark across all 5 scenes and 10 optical PSFs (1,740 runs per protocol). $\Delta$ denotes PSF-Blind minus Oracle-PSF; \textbf{SpectraLift} and \textbf{SpectraMorph} are inherently PSF-blind ($\Delta = 0.00$). Best PSF-Blind scores in \textbf{bold}.}",
+        r"\label{tab:dual-protocol}",
+        r"\setlength{\tabcolsep}{4.5pt}",
+        r"\begin{tabular}{lcccccccr}",
+        r"\toprule",
+        r"\textbf{Method} & \textbf{Blind PSNR} $\uparrow$ & \textbf{Oracle PSNR} & \textbf{$\Delta$PSNR} & \textbf{Blind Spread} $\downarrow$ & \textbf{Blind SAM} $\downarrow$ & \textbf{Blind ERGAS} $\downarrow$ & \textbf{Blind SSIM} $\uparrow$ & \textbf{Train (s)} $\downarrow$ \\",
+        r"\midrule",
+    ]
+    for r in csv_rows:
+        bp = f"\\textbf{{{r['Blind_PSNR']:.2f}}}" if abs(r["Blind_PSNR"] - best_blind_psnr) < 1e-4 else f"{r['Blind_PSNR']:.2f}"
+        bs = f"\\textbf{{{r['Blind_PSF_Spread_dB']:.2f}}}" if abs(r["Blind_PSF_Spread_dB"] - best_blind_spread) < 1e-4 else f"{r['Blind_PSF_Spread_dB']:.2f}"
+        bsam = f"\\textbf{{{r['Blind_SAM']:.2f}}}" if abs(r["Blind_SAM"] - best_blind_sam) < 1e-4 else f"{r['Blind_SAM']:.2f}"
+        berg = f"\\textbf{{{r['Blind_ERGAS']:.2f}}}" if abs(r["Blind_ERGAS"] - best_blind_ergas) < 1e-4 else f"{r['Blind_ERGAS']:.2f}"
+        bssim = f"\\textbf{{{r['Blind_SSIM']:.4f}}}" if abs(r["Blind_SSIM"] - best_blind_ssim) < 1e-4 else f"{r['Blind_SSIM']:.4f}"
+        dp = f"{r['Delta_PSNR_dB']:+.2f}" if abs(r["Delta_PSNR_dB"]) >= 0.005 else "0.00"
+        lines.append(
+            f"{r['Method']} & {bp} & {r['Oracle_PSNR']:.2f} & {dp} & {bs} & {bsam} & {berg} & {bssim} & {r['Blind_Train_s']:.1f} \\\\"
+        )
+    lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table*}"])
+    output_tex_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def run_psf_blind_and_dual_protocol_scoring_and_plotting(
+    drive_root: Path,
+    *,
+    force_rescore: bool = False,
+    num_workers: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Score all 20 `main_psf_blind` jobs, merge PSF-blind SpectraLift/SpectraMorph, and emit dual-protocol tables/plots."""
+    hb_root = drive_root / "HyperBench_v0.2"
+    results_dir = hb_root / "results"
+    scored_dir = results_dir / "scored_csv"
+    tables_blind_dir = results_dir / "tables_psf_blind"
+    tables_oracle_dir = results_dir / "tables"
+    figures_dir = hb_root / "figures"
+
+    blind_jobs = build_psf_blind_jobs(drive_root=drive_root)
+    blind_rows: List[Dict[str, Any]] = []
+
+    avail_bytes = _available_ram_bytes()
+    ram_str = f"{avail_bytes / (1024**3):.1f} GB avail" if avail_bytes else "unknown RAM"
+    worker_desc = f"{num_workers} fixed" if (num_workers is not None and num_workers > 0) else "auto RAM-aware"
+    print(
+        f"Scoring {len(blind_jobs)} PSF-Blind jobs (1,160 new cases; SpectraLift & SpectraMorph reused) on CPU "
+        f"(vCPUs={os.cpu_count()}, {ram_str}, threads={worker_desc})...",
+        flush=True,
+    )
+    t_all = time.perf_counter()
+
+    for idx, job in enumerate(blind_jobs, start=1):
+        out_csv = scored_dir / "main_psf_blind" / f"{job['scene_name']}__{job['method_name']}.csv"
+        t_job = time.perf_counter()
+        rows, used_w, from_cache = score_one_job(
+            job,
+            out_csv,
+            include_legacy_v1_metrics=False,
+            include_tgrs_split_metrics=True,
+            force_rescore=force_rescore,
+            num_workers=num_workers,
+        )
+        dt_job = time.perf_counter() - t_job
+        blind_rows.extend(rows)
+
+        psnr_vals = [_as_float(r.get("PSNR")) for r in rows if np.isfinite(_as_float(r.get("PSNR")))]
+        sam_vals = [_as_float(r.get("SAM")) for r in rows if np.isfinite(_as_float(r.get("SAM")))]
+        m_psnr = float(np.mean(psnr_vals)) if psnr_vals else float("nan")
+        m_sam = float(np.mean(sam_vals)) if sam_vals else float("nan")
+
+        elapsed = time.perf_counter() - t_all
+        eta = (elapsed / idx) * (len(blind_jobs) - idx)
+        mode_tag = "cached" if from_cache else f"{used_w}T"
+        print(
+            f"  [{idx:02d}/{len(blind_jobs)}] {job['scene_name']:<16s} x {job['method_name']:<12s} | "
+            f"{len(rows):2d}/{int(job['expected_cases']):2d} ({mode_tag:<6s}) | "
+            f"PSNR={m_psnr:5.2f} dB, SAM={m_sam:4.2f} deg | "
+            f"{dt_job:5.1f}s | ETA={_fmt_duration(eta)}",
+            flush=True,
+        )
+
+    # Reuse the 580 already-scored SpectraLift & SpectraMorph runs (both are 100% PSF-blind)
+    reused_count = 0
+    for scene_name in SCENES_REGISTRY:
+        for method_name in ("SpectraLift", "SpectraMorph"):
+            src_csv = scored_dir / "main_v02" / f"{scene_name}__{method_name}.csv"
+            if src_csv.exists():
+                with src_csv.open("r", newline="", encoding="utf-8") as f:
+                    for r in csv.DictReader(f):
+                        r_copy = dict(r)
+                        r_copy["suite_name"] = "main_psf_blind"
+                        r_copy["psf_given_to_methods"] = "none"
+                        blind_rows.append(r_copy)
+                        reused_count += 1
+    print(f"Merged {reused_count} inherently PSF-blind SpectraLift/SpectraMorph rows -> {len(blind_rows)} total PSF-Blind rows.", flush=True)
+
+    write_consolidated_csv(blind_rows, results_dir / "hyperbench_psf_blind_all_runs.csv")
+    write_tgrs_phase2_summary(
+        blind_rows,
+        results_dir / "tgrs_phase2_psf_blind_5scenes_test_split_summary.csv",
+    )
+
+    if blind_rows:
+        all_5_scenes = list(SCENES_REGISTRY.keys())
+        generate_psf_latex_table(
+            blind_rows,
+            metric="PSNR",
+            higher_is_better=True,
+            methods=METHOD_ORDER,
+            scenes_filter=all_5_scenes,
+            caption="PSF-Blind / Known-SRF mean PSNR (dB; higher is better) per (method, PSF) across all five benchmark scenes (29 measurements per cell). Best PSNR per row in \\textbf{bold}.",
+            label="tab:psf-blind-psnr",
+            output_tex_path=tables_blind_dir / "table_psf_psnr_5scenes.tex",
+            output_csv_path=tables_blind_dir / "table_psf_psnr_5scenes.csv",
+        )
+        generate_psf_latex_table(
+            blind_rows,
+            metric="SAM",
+            higher_is_better=False,
+            methods=METHOD_ORDER,
+            scenes_filter=all_5_scenes,
+            caption="PSF-Blind / Known-SRF mean SAM (degrees; lower is better) per (method, PSF) across all five benchmark scenes (29 measurements per cell). Best SAM per row in \\textbf{bold}.",
+            label="tab:psf-blind-sam",
+            output_tex_path=tables_blind_dir / "table_psf_sam_5scenes.tex",
+            output_csv_path=tables_blind_dir / "table_psf_sam_5scenes.csv",
+        )
+        generate_efficiency_table(
+            blind_rows,
+            output_tex_path=tables_blind_dir / "table_efficiency_summary.tex",
+            output_csv_path=tables_blind_dir / "table_efficiency_summary.csv",
+        )
+        generate_igarss_tables(blind_rows, tables_blind_dir)
+        write_axis_breakdown_csvs(blind_rows, tables_blind_dir)
+
+        plot_three_panel_robustness(
+            blind_rows,
+            metric="PSNR",
+            ylabel="PSNR (dB)",
+            output_pdf_path=figures_dir / "fig_psf_blind_robustness_psnr.pdf",
+        )
+        plot_three_panel_robustness(
+            blind_rows,
+            metric="SAM",
+            ylabel="SAM (degrees)",
+            output_pdf_path=figures_dir / "fig_psf_blind_robustness_sam.pdf",
+        )
+
+    # Dual-Protocol Comparison (Oracle-PSF vs PSF-Blind)
+    oracle_csv = results_dir / "hyperbench_v02_main_all_runs.csv"
+    dual_written = False
+    if oracle_csv.exists() and blind_rows:
+        with oracle_csv.open("r", newline="", encoding="utf-8") as f:
+            oracle_rows = list(csv.DictReader(f))
+        for dst_dir in (tables_blind_dir, tables_oracle_dir):
+            generate_dual_protocol_comparison_table(
+                oracle_rows,
+                blind_rows,
+                output_tex_path=dst_dir / "table_dual_protocol_oracle_vs_blind.tex",
+                output_csv_path=dst_dir / "table_dual_protocol_oracle_vs_blind.csv",
+            )
+        dual_written = True
+
+    total_sec = time.perf_counter() - t_all
+    print(f"\nAll PSF-Blind & Dual-Protocol CPU artifacts completed in {_fmt_duration(total_sec)}!", flush=True)
+    return {
+        "scored_psf_blind_rows": len(blind_rows),
+        "expected_psf_blind_rows": 1740,
+        "reused_psf_blind_rows": reused_count,
+        "dual_protocol_table_written": dual_written,
+        "elapsed_seconds": round(total_sec, 1),
+        "tables_psf_blind_dir": str(tables_blind_dir),
+        "figures_dir": str(figures_dir),
+    }
+
+
 plot_psfs_and_srfs_v02 = plot_psfs_and_srfs
 
 __all__ = [
+    "generate_dual_protocol_comparison_table",
     "generate_efficiency_table",
     "generate_igarss_tables",
     "generate_psf_latex_table",
@@ -1149,6 +1401,7 @@ __all__ = [
     "plot_psfs_and_srfs_v02",
     "plot_three_panel_robustness",
     "run_full_cpu_scoring_and_plotting",
+    "run_psf_blind_and_dual_protocol_scoring_and_plotting",
     "score_one_job",
     "write_axis_breakdown_csvs",
 ]
