@@ -1217,7 +1217,7 @@ def generate_dual_protocol_comparison_table(
     lines = [
         r"\begin{table*}[t]",
         r"\centering",
-        r"\caption{Operational PSF-Blind (Known-SRF, \texttt{psf\_given\_to\_methods=" + '"none"' + r"}) versus Non-Blind Oracle-PSF (\texttt{"system"}) benchmark across all 5 scenes and 10 optical PSFs (1,740 runs per protocol). $\Delta$ denotes PSF-Blind minus Oracle-PSF; \textbf{SpectraLift} and \textbf{SpectraMorph} are inherently PSF-blind ($\Delta = 0.00$). Best PSF-Blind scores in \textbf{bold}.}",
+        r"\caption{Operational PSF-Blind (Known-SRF, \texttt{psf\_given\_to\_methods=" + '"none"' + r"}) versus Non-Blind Oracle-PSF (\texttt{system}) benchmark across all 5 scenes and 10 optical PSFs (1,740 runs per protocol). $\Delta$ denotes PSF-Blind minus Oracle-PSF; \textbf{SpectraLift} and \textbf{SpectraMorph} are inherently PSF-blind ($\Delta = 0.00$). Best PSF-Blind scores in \textbf{bold}.}",
         r"\label{tab:dual-protocol}",
         r"\setlength{\tabcolsep}{4.5pt}",
         r"\begin{tabular}{lcccccccr}",
